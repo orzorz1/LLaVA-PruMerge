@@ -2,8 +2,10 @@
 """双差分视觉 token 打分，供 FastV 风格剪枝使用。
 
 相比 FastV（只用最后一个 token 行打分），本方法从两个无偏视角综合评估：
-  c_i — 图像内部：token i 被其它图像 token 关注的程度（因果校正后）
+  c_i — 图像内部 token-token：token i 被其它图像 token 关注的程度（经对称化与 ATE）
   r_i — 问题→图像：token i 被所有问题 token 关注的程度（天然无偏）
+  fastv_base_i — FastV 原始锚点分数（问题行对图像 token 的注意力）
+  合成 s_i = lambda_tt * c_i + r_i + fastv_base_i
 """
 from __future__ import annotations
 
@@ -40,11 +42,16 @@ def fastv_diff_image_scores(
       这些 token 能看到所有图像 token → 天然无因果偏差。
       聚合后做留一差分。等效于 FastV "最后 token 行" 的多投票者版本。
 
-    最终  s_i = c_i + lambda_tt * r_i
+    fastv_base_i：
+      使用 FastV 原始分数作为锚点，避免高压缩时完全丢掉 query-aligned 的强信号。
+
+    最终  s_i = lambda_tt * c_i + r_i + fastv_base_i
+      其中 lambda_tt 为图像内部 token-token 项权重。
     """
     if attn_avg.dim() != 2 or attn_avg.shape[0] != attn_avg.shape[1]:
         raise ValueError(f"attn_avg must be square 2D, got {tuple(attn_avg.shape)}")
     L = attn_avg.shape[0]
+    qi = question_row_index % L
     img_start = int(sys_len)
     img_end = min(img_start + int(n_img), L)
     n_eff = img_end - img_start
@@ -65,17 +72,20 @@ def fastv_diff_image_scores(
     col_means_img = col_sums_img / float(n_eff)                        # [n_eff]
     c = _ate_diff_1d(col_means_img)                                   # [n_eff]
 
-    # ---- r_i：问题/文本 → 图像重要性（天然无偏） ----
-    # 只取图像块之后的 token（问题、文本）：它们能看到所有图像 token，无因果偏差
+    # ---- r_i：问题/文本 → 图像重要性 ----
+    # 只取图像块之后的 token（问题/文本）对图像列的注意力；
+    # 这些 token 能看到所有图像 token，因此这里直接聚合 incoming 即可。
     n_q = L - img_end
     if n_q > 0:
-        q_to_img = attn_avg[img_end:, img_start:img_end]         # [n_q, n_eff]
+        q_to_img = attn_avg[img_end:, img_start:img_end]         # [n_q, n_eff]  A[question, image]
         q_col_sums = q_to_img.sum(dim=0)                         # [n_eff]
-        r = _ate_diff_1d(q_col_sums)                              # [n_eff]
+        r = _ate_diff_1d(q_col_sums)                             # [n_eff]
     else:
         r = torch.zeros(n_eff, device=device, dtype=dtype)
 
-    return c + float(lambda_tt) * r
+    fastv_base = attn_avg[qi, img_start:img_end]
+
+    return float(lambda_tt) * c + r
 
 
 def fastv_image_topk_indices(

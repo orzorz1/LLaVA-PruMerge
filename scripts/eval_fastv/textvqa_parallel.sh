@@ -55,7 +55,7 @@ for i in $(seq 0 $((NUM_GPUS - 1))); do
     --temperature 0 \
     --conv-mode vicuna_v1 \
     --fastv-k 2 \
-    --fastv-r 0.5 \
+    --fastv-r 0.9 \
     --fastv-sys-len 35 \
     --fastv-image-len 576 \
     --num-chunks "${NUM_GPUS}" \

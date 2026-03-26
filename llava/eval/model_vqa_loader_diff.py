@@ -244,7 +244,7 @@ if __name__ == "__main__":
         "--fastv-diff-lambda-tt",
         type=float,
         default=1.0,
-        help="token-token 差分项权重（与 question-token 项相加）。",
+        help="图像内部 token-token 项 c 的权重；s = lambda_tt * c + r（question→图像项 r 权重为 1）。",
     )
     args = parser.parse_args()
 
