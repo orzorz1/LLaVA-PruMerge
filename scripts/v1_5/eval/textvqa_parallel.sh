@@ -3,15 +3,18 @@
 #
 # 用法（在项目根目录）：
 #   NUM_GPUS=4 bash scripts/v1_5/eval/textvqa_parallel.sh
+# 指定物理 GPU（逗号分隔，条数须等于 NUM_GPUS），例如四卡 0/1/6/7：
+#   NUM_GPUS=4 GPU_IDS=0,1,6,7 bash scripts/v1_5/eval/textvqa_parallel.sh
 #
 # 可选环境变量：
-#   MODEL_BASE, MODEL_PATH, NUM_GPUS, MERGED_JSONL, PART_DIR
+#   MODEL_BASE, MODEL_PATH, NUM_GPUS, GPU_IDS, MERGED_JSONL, PART_DIR
 
 set -e
 ROOT="$(cd "$(dirname "$0")/../../.." && pwd)"
 cd "$ROOT"
 
 NUM_GPUS="${NUM_GPUS:-4}"
+GPU_IDS="${GPU_IDS:-}"
 MODEL_BASE="${MODEL_BASE:-lmsys/vicuna-7b-v1.5}"
 MODEL_PATH="${MODEL_PATH:-checkpoints/llava-v1.5-7b-lora-prunemerge}"
 MERGED_JSONL="${MERGED_JSONL:-./playground/data/eval/textvqa/answers/llava-v1.5-7b.jsonl}"
@@ -37,9 +40,23 @@ _parallel_kill_workers() {
 trap '_parallel_kill_workers; echo "[parallel] 已发送 SIGTERM 给所有 worker 并退出。"; exit 130' INT
 trap '_parallel_kill_workers; echo "[parallel] 已发送 SIGTERM 给所有 worker（SIGTERM）"; exit 143' TERM
 
+if [[ -n "$GPU_IDS" ]]; then
+  IFS=',' read -ra _GPU_ARR <<< "$GPU_IDS"
+  if [[ ${#_GPU_ARR[@]} -ne "$NUM_GPUS" ]]; then
+    echo "[parallel] 错误：GPU_IDS 须有 ${NUM_GPUS} 个 GPU 编号（当前 ${#_GPU_ARR[@]} 个）：${GPU_IDS}" >&2
+    exit 1
+  fi
+fi
+
 for i in $(seq 0 $((NUM_GPUS - 1))); do
-  echo "[parallel] GPU $i  chunk ${i}/${NUM_GPUS}"
-  CUDA_VISIBLE_DEVICES=$i python -m llava.eval.model_vqa_loader \
+  if [[ -n "$GPU_IDS" ]]; then
+    _PHYS="${_GPU_ARR[$i]}"
+    export CUDA_VISIBLE_DEVICES="${_PHYS// /}"
+  else
+    export CUDA_VISIBLE_DEVICES=$i
+  fi
+  echo "[parallel] CUDA_VISIBLE_DEVICES=${CUDA_VISIBLE_DEVICES}  chunk ${i}/${NUM_GPUS}"
+  python -m llava.eval.model_vqa_loader \
     --model-base "${MODEL_BASE}" \
     --model-path "${MODEL_PATH}" \
     --question-file ./playground/data/eval/textvqa/llava_textvqa_val_v051_ocr.jsonl \

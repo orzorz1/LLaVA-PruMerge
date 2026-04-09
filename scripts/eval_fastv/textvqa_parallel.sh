@@ -4,18 +4,21 @@
 #
 # 用法（在项目根目录）：
 #   NUM_GPUS=4 bash scripts/eval_fastv/textvqa_parallel.sh
-# 指定前 N 张卡：0..N-1，每卡跑一块数据，最后合并 jsonl 再 eval。
+# 指定物理 GPU（逗号分隔，条数须等于 NUM_GPUS），例如四卡 0/1/6/7：
+#   NUM_GPUS=4 GPU_IDS=0,1,6,7 bash scripts/eval_fastv/textvqa_parallel.sh
+# 未设 GPU_IDS 时：使用前 N 张卡 0..N-1，每卡跑一块数据，最后合并 jsonl 再 eval。
 #
 # Ctrl+C / SIGTERM：会向本脚本启动的所有 python 子进程发 SIGTERM，避免「停一个、其余仍跑」。
 #
 # 可选环境变量：
-#   MODEL_PATH, NUM_GPUS, DISABLE_PRUMERGE, MERGED_JSONL, PART_DIR
+#   MODEL_PATH, NUM_GPUS, GPU_IDS, DISABLE_PRUMERGE, MERGED_JSONL, PART_DIR
 
 set -e
 ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
 cd "$ROOT"
 
 NUM_GPUS="${NUM_GPUS:-4}"
+GPU_IDS="${GPU_IDS:-}"
 MODEL_PATH="${MODEL_PATH:-liuhaotian/llava-v1.5-7b}"
 MERGED_JSONL="${MERGED_JSONL:-./playground/data/eval/textvqa/answers/llava-v1.5-7b-fastv.jsonl}"
 PART_DIR="${PART_DIR:-./playground/data/eval/textvqa/answers/_fastv_parallel_parts}"
@@ -45,9 +48,23 @@ _parallel_kill_workers() {
 trap '_parallel_kill_workers; echo "[parallel] 已发送 SIGTERM 给所有 worker 并退出。"; exit 130' INT
 trap '_parallel_kill_workers; echo "[parallel] 已发送 SIGTERM 给所有 worker（SIGTERM）"; exit 143' TERM
 
+if [[ -n "$GPU_IDS" ]]; then
+  IFS=',' read -ra _GPU_ARR <<< "$GPU_IDS"
+  if [[ ${#_GPU_ARR[@]} -ne "$NUM_GPUS" ]]; then
+    echo "[parallel] 错误：GPU_IDS 须有 ${NUM_GPUS} 个 GPU 编号（当前 ${#_GPU_ARR[@]} 个）：${GPU_IDS}" >&2
+    exit 1
+  fi
+fi
+
 for i in $(seq 0 $((NUM_GPUS - 1))); do
-  echo "[parallel] GPU $i  chunk ${i}/${NUM_GPUS}"
-  CUDA_VISIBLE_DEVICES=$i python -m llava.eval.model_vqa_loader_fastv \
+  if [[ -n "$GPU_IDS" ]]; then
+    _PHYS="${_GPU_ARR[$i]}"
+    export CUDA_VISIBLE_DEVICES="${_PHYS// /}"
+  else
+    export CUDA_VISIBLE_DEVICES=$i
+  fi
+  echo "[parallel] CUDA_VISIBLE_DEVICES=${CUDA_VISIBLE_DEVICES}  chunk ${i}/${NUM_GPUS}"
+  python -m llava.eval.model_vqa_loader_fastv \
     --model-path "${MODEL_PATH}" \
     --question-file ./playground/data/eval/textvqa/llava_textvqa_val_v051_ocr.jsonl \
     --image-folder ./playground/data/eval/textvqa/train_images \

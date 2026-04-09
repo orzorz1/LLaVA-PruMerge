@@ -15,7 +15,7 @@ import torch
 from transformers.modeling_outputs import BaseModelOutputWithPast
 from transformers.models.llama.modeling_llama import LlamaModel, logger
 
-from .fastv_diff import fastv_image_topk_indices
+from .fastv_diff import fastv_image_topk_indices_diverse
 
 
 def patch_llama_rotary_emb_for_fastv(llama_inner: LlamaModel, rope_table_len: int = 1000) -> None:
@@ -72,6 +72,8 @@ class LlamaModelFastVDiff(LlamaModel):
         self.fast_v_rope_positions_after_prune = "relative"
         self.use_fastv_diff = True
         self.fastv_diff_lambda_tt = 1.0
+        self.fastv_diff_stage2_layer_offset = 2
+        self.fastv_diff_stage2_diversity_gamma = 0.20
 
     def forward(
         self,
@@ -185,14 +187,63 @@ class LlamaModelFastVDiff(LlamaModel):
 
         SYS_LENGTH = self.fast_v_sys_length
         IMAGE_TOKEN_LENGTH = self.fast_v_image_token_length
-        ATTENTION_RANK = self.fast_v_attention_rank
-        # 同 fastv：AGG_LAYER = fastv_k，表示「从第几层开始做删减图像 token」
+        FINAL_ATTENTION_RANK = self.fast_v_attention_rank
+        # 同 fastv：AGG_LAYER = fastv_k，表示第一阶段从第几层开始做删减图像 token
         AGG_LAYER = self.fast_v_agg_layer
+        stage2_offset = int(getattr(self, "fastv_diff_stage2_layer_offset", 2))
+        use_two_stage = stage2_offset > 0
+        STAGE2_LAYER = min(len(self.layers) - 1, AGG_LAYER + stage2_offset) if use_two_stage else AGG_LAYER
         device = input_ids.device if input_ids is not None else inputs_embeds.device
 
         layer_outputs = None
         # 每条序列开始前清掉；若剪枝后需要扩大 RoPE 表长度，会在下面写入最大位置
         self._fastv_rope_index_ub = None
+        current_n_img = None
+        stage2_enabled = False
+
+        def _prune_image_tokens(last_layer_attention_avg, cur_hidden_states, n_img, target_keep):
+            nonlocal position_ids
+            img_end = SYS_LENGTH + n_img
+            image_hidden = cur_hidden_states[0, SYS_LENGTH:img_end, :]
+            top_attention_rank_index = fastv_image_topk_indices_diverse(
+                last_layer_attention_avg,
+                image_hidden,
+                SYS_LENGTH,
+                n_img,
+                target_keep,
+                use_diff=bool(getattr(self, "use_fastv_diff", True)),
+                lambda_tt=float(getattr(self, "fastv_diff_lambda_tt", 1.0)),
+                question_row_index=-1,
+                gamma=float(getattr(self, "fastv_diff_stage2_diversity_gamma", 0.20)),
+            )
+
+            keep_indexs = torch.cat(
+                (
+                    torch.arange(SYS_LENGTH, device=device),
+                    top_attention_rank_index,
+                    torch.arange(img_end, cur_hidden_states.shape[1], device=device),
+                )
+            )
+            keep_indexs = keep_indexs.sort().values
+            new_seq_length = keep_indexs.shape[0]
+            cur_hidden_states = cur_hidden_states[:, keep_indexs, :]
+
+            pos_mode = getattr(self, "fast_v_rope_positions_after_prune", "relative")
+            if pos_mode == "absolute":
+                position_ids = position_ids[:, keep_indexs]
+                self._fastv_rope_index_ub = int(position_ids.max().item()) + 1
+            else:
+                position_ids = (
+                    torch.arange(new_seq_length, device=device, dtype=torch.long)
+                    .unsqueeze(0)
+                    .expand(batch_size, -1)
+                )
+                self._fastv_rope_index_ub = None
+
+            new_attention_mask = self._prepare_decoder_attention_mask(
+                None, (batch_size, new_seq_length), inputs_embeds, 0
+            )
+            return cur_hidden_states, new_attention_mask, int(top_attention_rank_index.numel())
 
         for idx, decoder_layer in enumerate(self.layers):
             if output_hidden_states:
@@ -216,8 +267,11 @@ class LlamaModelFastVDiff(LlamaModel):
                     None,
                 )
             else:
-                # 和 FastV 一样：先在前一层把注意力算出来存下来，再在 AGG_LAYER 这一层开头删图像 token
-                need_attn_for_prune = idx == AGG_LAYER - 1
+                # 两阶段剪枝：
+                # 1) AGG_LAYER：先粗筛到一个中间规模
+                # 2) STAGE2_LAYER：再精筛到最终 token 数
+                # 两个阶段都使用同一套“相关性 + 去重”贪心选择。
+                need_attn_for_prune = idx == AGG_LAYER - 1 or (use_two_stage and stage2_enabled and idx == STAGE2_LAYER - 1)
                 layer_out_att = True if need_attn_for_prune else output_attentions
 
                 if idx < AGG_LAYER:
@@ -225,66 +279,46 @@ class LlamaModelFastVDiff(LlamaModel):
                 elif idx == AGG_LAYER:
                     if layer_outputs is None:
                         raise RuntimeError("FastV: expected previous layer outputs before agg layer")
-                    last_layer_attention = layer_outputs[1]
+                    last_layer_attention_avg = torch.mean(layer_outputs[1], dim=1)[0]
 
-                    # 多头平均成一张「谁在看谁」的方阵；一般只跑一条样本，取第 0 个
-                    last_layer_attention_avg = torch.mean(last_layer_attention, dim=1)[0]
-
-                    # 图像占多少个 token：默认 576；PruMerge 会少很多，用 encode_images 里记好的数
                     n_img_cfg = IMAGE_TOKEN_LENGTH
                     n_img_rt = getattr(self, "_fastv_runtime_n_image", None)
                     if n_img_rt is not None:
                         n_img = int(n_img_rt)
                     else:
                         n_img = int(n_img_cfg)
-
-                    # 别让图像段超出当前句子长度；至少留 1 个图像 token
                     max_img_span = max(0, seq_length_with_past - SYS_LENGTH)
                     n_img = max(1, min(n_img, max_img_span))
-                    img_end = SYS_LENGTH + n_img
 
-                    # 在图像块里挑要保留哪些位置：开双差分就用 ATE 分数；关掉则用和 FastV 一样的「最后 token→图像」注意力
-                    # question_row_index=-1 表示用「最后那个 token」当问题那一行
-                    top_attention_rank_index = fastv_image_topk_indices(
-                        last_layer_attention_avg,
-                        SYS_LENGTH,
-                        n_img,
-                        ATTENTION_RANK,
-                        use_diff=bool(getattr(self, "use_fastv_diff", True)),
-                        lambda_tt=float(getattr(self, "fastv_diff_lambda_tt", 1.0)),
-                        question_row_index=-1,
-                    )
-
-                    # 前面系统词 + 挑中的图像 + 图像后面的话，排序后按顺序裁剪
-                    keep_indexs = torch.cat(
-                        (
-                            torch.arange(SYS_LENGTH, device=device),
-                            top_attention_rank_index,
-                            torch.arange(img_end, seq_length_with_past, device=device),
-                        )
-                    )
-                    keep_indexs = keep_indexs.sort().values
-                    new_seq_length = keep_indexs.shape[0]
-
-                    # 只保留这些位置上的向量
-                    hidden_states = hidden_states[:, keep_indexs, :]
-
-                    # 裁剪后位置编号：relative 从 0 重数；absolute 还用原句子里的位置号（RoPE 要够长）
-                    pos_mode = getattr(self, "fast_v_rope_positions_after_prune", "relative")
-                    if pos_mode == "absolute":
-                        position_ids = keep_indexs.unsqueeze(0).expand(batch_size, -1)
-                        self._fastv_rope_index_ub = int(keep_indexs.max().item()) + 1
+                    if use_two_stage:
+                        target_keep = max(FINAL_ATTENTION_RANK, int(round((n_img * FINAL_ATTENTION_RANK) ** 0.5)))
+                        target_keep = min(target_keep, n_img)
                     else:
-                        # 新序列从 0 开始编号
-                        position_ids = (
-                            torch.arange(new_seq_length, device=device, dtype=torch.long)
-                            .unsqueeze(0)
-                            .expand(batch_size, -1)
+                        target_keep = FINAL_ATTENTION_RANK
+
+                    if target_keep < n_img:
+                        hidden_states, new_attention_mask, current_n_img = _prune_image_tokens(
+                            last_layer_attention_avg,
+                            hidden_states,
+                            n_img,
+                            target_keep,
                         )
-                        self._fastv_rope_index_ub = None
-                    new_attention_mask = self._prepare_decoder_attention_mask(
-                        None, (batch_size, new_seq_length), inputs_embeds, 0
+                    else:
+                        current_n_img = n_img
+                        new_attention_mask = attention_mask
+
+                    stage2_enabled = use_two_stage and current_n_img > FINAL_ATTENTION_RANK and STAGE2_LAYER > AGG_LAYER
+                elif use_two_stage and stage2_enabled and idx == STAGE2_LAYER:
+                    if layer_outputs is None:
+                        raise RuntimeError("FastV: expected previous layer outputs before second prune layer")
+                    last_layer_attention_avg = torch.mean(layer_outputs[1], dim=1)[0]
+                    hidden_states, new_attention_mask, current_n_img = _prune_image_tokens(
+                        last_layer_attention_avg,
+                        hidden_states,
+                        current_n_img,
+                        FINAL_ATTENTION_RANK,
                     )
+                    stage2_enabled = False
                 else:
                     new_attention_mask = self._prepare_decoder_attention_mask(
                         None, (batch_size, hidden_states.shape[1]), inputs_embeds, 0
@@ -338,6 +372,8 @@ def configure_llama_fastv_diff(
     rope_positions_after_prune: str = "relative",
     use_fastv_diff: bool = True,
     fastv_diff_lambda_tt: float = 1.0,
+    fastv_diff_stage2_layer_offset: int = 2,
+    fastv_diff_stage2_diversity_gamma: float = 0.20,
 ) -> None:
     """Attach FastV + diff hyper-parameters to the inner LLaMA (``LlamaModelFastVDiff`` instance)."""
     if fastv_k <= 0:
@@ -353,4 +389,6 @@ def configure_llama_fastv_diff(
     llama_inner.fast_v_rope_positions_after_prune = rope_positions_after_prune
     llama_inner.use_fastv_diff = bool(use_fastv_diff)
     llama_inner.fastv_diff_lambda_tt = float(fastv_diff_lambda_tt)
+    llama_inner.fastv_diff_stage2_layer_offset = int(fastv_diff_stage2_layer_offset)
+    llama_inner.fastv_diff_stage2_diversity_gamma = float(fastv_diff_stage2_diversity_gamma)
     patch_llama_rotary_emb_for_fastv(llama_inner, rope_table_len=rope_table_len)

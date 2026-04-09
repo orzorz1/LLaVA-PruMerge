@@ -9,11 +9,21 @@ from llava.model.builder import load_pretrained_model
 from llava.utils import disable_torch_init
 from llava.mm_utils import tokenizer_image_token, get_model_name_from_path, KeywordsStoppingCriteria
 
-from PIL import Image
+import math
 
 import requests
-from PIL import Image
 from io import BytesIO
+from PIL import Image
+
+
+def split_list(lst, n):
+    chunk_size = math.ceil(len(lst) / n)
+    return [lst[i : i + chunk_size] for i in range(0, len(lst), chunk_size)]
+
+
+def get_chunk(lst, n, k):
+    chunks = split_list(lst, n)
+    return chunks[k]
 
 
 def load_image(image_file):
@@ -36,14 +46,16 @@ def eval_model(args):
 
     
     with open(args.questions_file) as f:
-        llvqa_data = json.load(f)  
-        
+        llvqa_data = json.load(f)
+
+    llvqa_data = get_chunk(llvqa_data, args.num_chunks, args.chunk_idx)
+
     for i, llddata in enumerate(tqdm(llvqa_data)):
         filename = llddata["img_path"]
         if args.lang == "en":
             message = llddata["question"] + "\nChoose between one of the options as follows:\n"
         elif args.lang == "zh":
-            message = llddata["question"] + "\在下列选项中选择一个:\n"
+            message = llddata["question"] + "\n在下列选项中选择一个:\n"
         else:
             raise NotImplementedError("Q-Bench does not support languages other than English (en) and Chinese (zh) yet. Contact us (https://github.com/VQAssessment/Q-Bench/) to convert  Q-Bench into more languages.")
         for choice, ans in zip(["A.", "B.", "C.", "D."], llddata["candidates"]):
@@ -117,6 +129,8 @@ if __name__ == "__main__":
     parser.add_argument("--answers-file", type=str, default="answer.jsonl")
     parser.add_argument("--conv-mode", type=str, default="llava_v1")
     parser.add_argument("--lang", type=str, default="en")
+    parser.add_argument("--num-chunks", type=int, default=1)
+    parser.add_argument("--chunk-idx", type=int, default=0)
     args = parser.parse_args()
 
     eval_model(args)
