@@ -12,11 +12,14 @@
 #
 # 【使用方式】
 #   NUM_GPUS=4 bash scripts/eval_llava/textvqa_parallel.sh
+# 指定物理 GPU（逗号分隔，条数须等于 NUM_GPUS），例如四卡 0/1/6/7：
+#   NUM_GPUS=4 GPU_IDS=0,1,6,7 bash scripts/eval_llava/textvqa_parallel.sh
 #
 # 【可选环境变量】
 #   MODEL_PATH   : 模型路径，可以是 HuggingFace 名字或本地路径
 #                  默认值：liuhaotian/llava-v1.5-7b
 #   NUM_GPUS     : 使用的 GPU 数量，默认 4
+#   GPU_IDS      : 物理 GPU 编号列表，不设则使用 0..NUM_GPUS-1
 #   MERGED_JSONL : 最终合并后的答案文件路径
 #   PART_DIR     : 各 chunk 的临时输出目录
 # ============================================================================
@@ -33,6 +36,7 @@ cd "$ROOT"
 
 # 并行 GPU 数量，默认 4 张卡
 NUM_GPUS="${NUM_GPUS:-4}"
+GPU_IDS="${GPU_IDS:-}"
 
 # 模型路径：HuggingFace 模型名 或 本地绝对路径
 MODEL_PATH="${MODEL_PATH:-liuhaotian/llava-v1.5-7b}"
@@ -79,6 +83,14 @@ trap '_parallel_kill_workers; echo "[parallel] SIGINT，已终止 worker。"; ex
 # 捕获 SIGTERM：同上，退出码 143
 trap '_parallel_kill_workers; echo "[parallel] SIGTERM"; exit 143' TERM
 
+if [[ -n "$GPU_IDS" ]]; then
+  IFS=',' read -ra _GPU_ARR <<< "$GPU_IDS"
+  if [[ ${#_GPU_ARR[@]} -ne "$NUM_GPUS" ]]; then
+    echo "[parallel] 错误：GPU_IDS 须有 ${NUM_GPUS} 个 GPU 编号（当前 ${#_GPU_ARR[@]} 个）：${GPU_IDS}" >&2
+    exit 1
+  fi
+fi
+
 # ============================================================================
 #  第一阶段：多卡并行推理
 # ============================================================================
@@ -87,12 +99,17 @@ trap '_parallel_kill_workers; echo "[parallel] SIGTERM"; exit 143' TERM
 #   总共分为 NUM_GPUS 个 chunk，当前进程只处理第 i 个 chunk
 
 for i in $(seq 0 $((NUM_GPUS - 1))); do
-  echo "[parallel] GPU $i  chunk ${i}/${NUM_GPUS}"
+  if [[ -n "$GPU_IDS" ]]; then
+    _PHYS="${_GPU_ARR[$i]}"
+    export CUDA_VISIBLE_DEVICES="${_PHYS// /}"
+  else
+    export CUDA_VISIBLE_DEVICES=$i
+  fi
+  echo "[parallel] CUDA_VISIBLE_DEVICES=${CUDA_VISIBLE_DEVICES}  chunk ${i}/${NUM_GPUS}"
 
-  # CUDA_VISIBLE_DEVICES=$i  : 将第 i 张物理 GPU 映射为当前进程可见的唯一 GPU
-  # DISABLE_PRUMERGE=1       : 确保子进程也禁用 PruMerge
-  # &                        : 在后台运行，不阻塞循环
-  CUDA_VISIBLE_DEVICES=$i DISABLE_PRUMERGE=1 python -m llava.eval.model_vqa_loader \
+  # DISABLE_PRUMERGE=1 : 确保子进程也禁用 PruMerge
+  # &                 : 在后台运行，不阻塞循环
+  DISABLE_PRUMERGE=1 python -m llava.eval.model_vqa_loader \
     --model-path "${MODEL_PATH}" \
     --question-file ./playground/data/eval/textvqa/llava_textvqa_val_v051_ocr.jsonl \
     --image-folder ./playground/data/eval/textvqa/train_images \

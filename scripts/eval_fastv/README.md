@@ -30,6 +30,24 @@ NUM_GPUS=4 bash scripts/eval_fastv/textvqa_parallel.sh
 - 合并结果默认写到：`playground/data/eval/textvqa/answers/llava-v1.5-7b-fastv.jsonl`（可用 **`MERGED_JSONL`** 覆盖）。
 - 分片临时文件目录：**`PART_DIR`**（默认 `answers/_fastv_parallel_parts/`）。
 - 需要 **`--fastv-rope-table-len`** 等与单机脚本一致时，可自行编辑 `textvqa_parallel.sh` 里 `python -m` 那一行，与 `textvqa.sh` 对齐。
+- 其他数据集的并行脚本已支持环境变量 **`FASTV_K`**、**`FASTV_R`**、**`FASTV_SYS_LEN`**、**`FASTV_IMAGE_LEN`**（见下表）；`textvqa_parallel.sh` 仍为脚本内写死的 `2 / 0.9 / 35 / 576`，需要时可同样改成变量或与下表脚本对齐。
+
+### 其他数据集多卡并行（`model_vqa_loader_fastv`）
+
+与 `scripts/eval_diff/*_parallel.sh` 一一对应，入口为 **`llava.eval.model_vqa_loader_fastv`**，无 `fastv-diff` 相关参数。公共环境变量：**`NUM_GPUS`**、**`GPU_IDS`**、**`MODEL_PATH`**、**`MODEL_BASE`**、**`DISABLE_PRUMERGE`**、**`MERGED_JSONL`**、**`PART_DIR`**、剪枝 **`FASTV_*`**。
+
+| 脚本 | 说明 |
+|------|------|
+| `vqav2_parallel.sh` | 合并 → `convert_vqav2_for_submission.py` |
+| `gqa_parallel.sh` | 合并 → `convert_gqa_for_eval.py` → `eval.py` |
+| `vizwiz_parallel.sh` | 合并 → `convert_vizwiz_for_submission.py` |
+| `pope_parallel.sh` | 合并 → `eval_pope.py` |
+| `mme_parallel.sh` | 合并 → `convert_answer_to_mme.py` → `calculation.py`（**`EXPERIMENT`**） |
+| `seed_parallel.sh` | 合并 → `convert_seed_for_submission.py`（**`CKPT`**） |
+| `mmvet_parallel.sh` | 合并 → `convert_mmvet_for_eval.py`（**`MAX_NEW_TOKENS`** 默认 1024） |
+| `llavabench_parallel.sh` | 合并 → `eval_gpt_review_bench.py` → `summarize_gpt_review.py` |
+
+**MMBench / MMBench-CN / ScienceQA / Q-Bench**：使用 **`model_vqa_mmbench_fastv`**、**`model_vqa_science_fastv`**、**`model_vqa_qbench_fastv`**。脚本：`mmbench_parallel.sh`、`mmbench_cn_parallel.sh`、`sqa_parallel.sh`、`qbench_parallel.sh`、`qbench_zh_parallel.sh`。**efficient_sqa**（4bit）无 FastV 变体，请用 `eval_llava/efficient_sqa_parallel.sh`。
 
 每张卡都会**单独加载一份模型**（显存 × 进程数）；若只想「模型拆到多卡、单进程」，用默认 `device_map="auto"` 即可，不要用本并行脚本。
 

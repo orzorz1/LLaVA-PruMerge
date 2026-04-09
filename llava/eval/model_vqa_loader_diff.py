@@ -117,6 +117,8 @@ def eval_model(args):
         fastv_rope_positions_after_prune=args.fastv_rope_positions_after_prune,
         use_fastv_diff=not args.no_fastv_diff,
         fastv_diff_lambda_tt=args.fastv_diff_lambda_tt,
+        fastv_diff_stage2_layer_offset=args.fastv_diff_stage2_layer_offset,
+        fastv_diff_stage2_diversity_gamma=args.fastv_diff_stage2_diversity_gamma,
     )
     infer_device = _llava_lm_device(model)
     infer_dtype = getattr(model, "dtype", torch.float16)
@@ -185,6 +187,8 @@ def eval_model(args):
                         "fastv_rope_positions_after_prune": args.fastv_rope_positions_after_prune,
                         "use_fastv_diff": not args.no_fastv_diff,
                         "fastv_diff_lambda_tt": args.fastv_diff_lambda_tt,
+                        "fastv_diff_stage2_layer_offset": args.fastv_diff_stage2_layer_offset,
+                        "fastv_diff_stage2_diversity_gamma": args.fastv_diff_stage2_diversity_gamma,
                     },
                 }
             )
@@ -245,6 +249,18 @@ if __name__ == "__main__":
         type=float,
         default=1.0,
         help="图像内部 token-token 项 c 的权重；s = lambda_tt * c + r（question→图像项 r 权重为 1）。",
+    )
+    parser.add_argument(
+        "--fastv-diff-stage2-layer-offset",
+        type=int,
+        default=2,
+        help="第二阶段相对第一阶段的层偏移；stage2_layer = fastv_k + offset。若为 0，则关闭第二阶段，直接单阶段压到最终保留数。",
+    )
+    parser.add_argument(
+        "--fastv-diff-stage2-diversity-gamma",
+        type=float,
+        default=0.20,
+        help="diversity-aware greedy 的去重惩罚强度；当前第一、第二阶段共用。",
     )
     args = parser.parse_args()
 

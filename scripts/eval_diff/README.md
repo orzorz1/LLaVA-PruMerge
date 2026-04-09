@@ -39,6 +39,23 @@ NUM_GPUS=4 bash scripts/eval_diff/textvqa_parallel.sh
 - **`MERGED_JSONL`**、**`PART_DIR`**、**`NUM_GPUS`**、**`MODEL_PATH`** 与 `eval_fastv` 用法相同
 - **`FASTV_DIFF_LAMBDA_TT`**：各 worker 共用
 
+## 其他数据集多卡并行（`model_vqa_loader_diff`）
+
+结构均与 `textvqa_parallel.sh` 一致：`NUM_GPUS`、`GPU_IDS`、`MODEL_PATH`、可选 **`MODEL_BASE`**（LoRA 时）、剪枝相关 **`FASTV_K`** / **`FASTV_R`** / **`FASTV_SYS_LEN`** / **`FASTV_IMAGE_LEN`** / **`FASTV_DIFF_*`**；合并 jsonl 后接各任务原有 `scripts/` 或 `llava/eval/` 后处理。
+
+| 脚本 | 说明 |
+|------|------|
+| `vqav2_parallel.sh` | 合并 → `convert_vqav2_for_submission.py`；可选 **`SPLIT`**、**`CKPT`**（与 `answers_upload` 目录一致） |
+| `gqa_parallel.sh` | 合并 → `convert_gqa_for_eval.py` → `gqa/data/eval/eval.py`；需已配置 GQA 数据与 gist 版 `eval.py`（见 `docs/Evaluation.md`） |
+| `vizwiz_parallel.sh` | 合并 → `convert_vizwiz_for_submission.py`；可选 **`UPLOAD_JSON`** |
+| `pope_parallel.sh` | 合并 → `eval_pope.py` |
+| `mme_parallel.sh` | 合并 → `MME/convert_answer_to_mme.py` → `eval_tool/calculation.py`；**`EXPERIMENT`** 决定 `answers/<name>.jsonl` 与结果目录名 |
+| `seed_parallel.sh` | 合并 → `convert_seed_for_submission.py`；**`CKPT`** 用于子目录与上传文件名 |
+| `mmvet_parallel.sh` | 合并 → `convert_mmvet_for_eval.py`；默认 **`MAX_NEW_TOKENS=1024`** |
+| `llavabench_parallel.sh` | 合并 → `eval_gpt_review_bench.py` → `summarize_gpt_review.py`；**`ANSWER_NAME`** 控制输出路径 |
+
+**MMBench / MMBench-CN / ScienceQA / Q-Bench**：已提供 **`model_vqa_mmbench_diff`**、**`model_vqa_science_diff`**、**`model_vqa_qbench_diff`** 与并行 shell：`mmbench_parallel.sh`、`mmbench_cn_parallel.sh`、`sqa_parallel.sh`、`qbench_parallel.sh`、`qbench_zh_parallel.sh`。
+
 ## CLI 额外参数（`model_vqa_loader_diff`）
 
 - **`--no-fastv-diff`**：关闭双差分，与 `eval_fastv` 的排名方式一致（仍走 `LlamaModelFastVDiff` 与同一套剪枝流程）

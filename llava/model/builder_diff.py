@@ -32,6 +32,8 @@ def load_pretrained_model_diff(
     fastv_rope_positions_after_prune="relative",
     use_fastv_diff=True,
     fastv_diff_lambda_tt=1.0,
+    fastv_diff_stage2_layer_offset=2,
+    fastv_diff_stage2_diversity_gamma=0.20,
     **kwargs,
 ):
     """Same as ``load_pretrained_model_fastv`` but uses ``LlavaLlamaForCausalLMFastVDiff`` (diff token scoring)."""
@@ -209,12 +211,15 @@ def load_pretrained_model_diff(
                 rope_positions_after_prune=fastv_rope_positions_after_prune,
                 use_fastv_diff=use_fastv_diff,
                 fastv_diff_lambda_tt=fastv_diff_lambda_tt,
+                fastv_diff_stage2_layer_offset=fastv_diff_stage2_layer_offset,
+                fastv_diff_stage2_diversity_gamma=fastv_diff_stage2_diversity_gamma,
             )
             print(
                 f"[FastV+diff] enabled: k={fastv_k}, r={fastv_r}, sys_len={fastv_sys_len}, "
                 f"image_len={fastv_image_len}, keep_tokens={max(1, int(round(fastv_image_len * (1.0 - fastv_r))))}, "
                 f"rope_table_len={fastv_rope_table_len}, rope_pos_after_prune={fastv_rope_positions_after_prune}, "
-                f"use_diff={use_fastv_diff}, lambda_tt={fastv_diff_lambda_tt}"
+                f"use_diff={use_fastv_diff}, lambda_tt={fastv_diff_lambda_tt}, "
+                f"stage2_offset={fastv_diff_stage2_layer_offset}, stage2_gamma={fastv_diff_stage2_diversity_gamma}"
             )
 
     if hasattr(model.config, "max_sequence_length"):

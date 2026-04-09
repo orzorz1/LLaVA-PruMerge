@@ -4,12 +4,14 @@
 相比 FastV（只用最后一个 token 行打分），本方法从两个无偏视角综合评估：
   c_i — 图像内部 token-token：token i 被其它图像 token 关注的程度（经对称化与 ATE）
   r_i — 问题→图像：token i 被所有问题 token 关注的程度（天然无偏）
-  fastv_base_i — FastV 原始锚点分数（问题行对图像 token 的注意力）
-  合成 s_i = lambda_tt * c_i + r_i + fastv_base_i
+  另外支持用“相关性 - 多样性惩罚”的贪心策略挑 token
 """
 from __future__ import annotations
 
 import torch
+import torch.nn.functional as F
+
+SECOND_STAGE_DIVERSITY_GAMMA = 0.20
 
 
 def _ate_diff_1d(x: torch.Tensor) -> torch.Tensor:
@@ -19,6 +21,43 @@ def _ate_diff_1d(x: torch.Tensor) -> torch.Tensor:
         return torch.zeros_like(x)
     total = x.sum()
     return (n * x - total) / (n - 1)
+
+
+def _diverse_greedy_topk_indices(
+    scores: torch.Tensor,
+    image_hidden: torch.Tensor,
+    k: int,
+    *,
+    gamma: float = SECOND_STAGE_DIVERSITY_GAMMA,
+) -> torch.Tensor:
+    """MMR-like greedy top-k: relevance 减去与已选 token 的最大相似度惩罚。"""
+    n = scores.numel()
+    if n == 0:
+        return torch.empty(0, device=scores.device, dtype=torch.long)
+    if k >= n:
+        return torch.arange(n, device=scores.device, dtype=torch.long)
+
+    rel = scores.to(dtype=torch.float32)
+    rel = rel / rel.abs().mean().clamp(min=1e-6)
+
+    feats = F.normalize(image_hidden.to(dtype=torch.float32), p=2, dim=-1)
+    sim = torch.clamp(feats @ feats.transpose(0, 1), min=0.0)
+
+    available = torch.ones(n, device=scores.device, dtype=torch.bool)
+    first = int(torch.argmax(rel).item())
+    selected = [first]
+    available[first] = False
+    max_sim = sim[first].clone()
+
+    while len(selected) < k:
+        objective = rel - float(gamma) * max_sim
+        objective = objective.masked_fill(~available, float("-inf"))
+        nxt = int(torch.argmax(objective).item())
+        selected.append(nxt)
+        available[nxt] = False
+        max_sim = torch.maximum(max_sim, sim[nxt])
+
+    return torch.tensor(selected, device=scores.device, dtype=torch.long)
 
 
 def fastv_diff_image_scores(
@@ -42,16 +81,12 @@ def fastv_diff_image_scores(
       这些 token 能看到所有图像 token → 天然无因果偏差。
       聚合后做留一差分。等效于 FastV "最后 token 行" 的多投票者版本。
 
-    fastv_base_i：
-      使用 FastV 原始分数作为锚点，避免高压缩时完全丢掉 query-aligned 的强信号。
-
-    最终  s_i = lambda_tt * c_i + r_i + fastv_base_i
+    最终  s_i = lambda_tt * c_i + r_i
       其中 lambda_tt 为图像内部 token-token 项权重。
     """
     if attn_avg.dim() != 2 or attn_avg.shape[0] != attn_avg.shape[1]:
         raise ValueError(f"attn_avg must be square 2D, got {tuple(attn_avg.shape)}")
     L = attn_avg.shape[0]
-    qi = question_row_index % L
     img_start = int(sys_len)
     img_end = min(img_start + int(n_img), L)
     n_eff = img_end - img_start
@@ -82,8 +117,6 @@ def fastv_diff_image_scores(
         r = _ate_diff_1d(q_col_sums)                             # [n_eff]
     else:
         r = torch.zeros(n_eff, device=device, dtype=dtype)
-
-    fastv_base = attn_avg[qi, img_start:img_end]
 
     return float(lambda_tt) * c + r
 
@@ -128,4 +161,44 @@ def fastv_image_topk_indices(
         scores = attn_avg[qi, img_start:img_end]
 
     top_local = scores.topk(k, dim=-1).indices
+    return top_local + img_start
+
+
+def fastv_image_topk_indices_diverse(
+    attn_avg: torch.Tensor,
+    image_hidden: torch.Tensor,
+    sys_len: int,
+    n_img: int,
+    attention_rank: int,
+    *,
+    use_diff: bool,
+    lambda_tt: float = 1.0,
+    question_row_index: int = -1,
+    gamma: float = SECOND_STAGE_DIVERSITY_GAMMA,
+) -> torch.Tensor:
+    """使用相关性 + 多样性贪心挑选视觉 token。"""
+    device = attn_avg.device
+    l_max = attn_avg.shape[0]
+    img_start = int(sys_len)
+    img_end = min(img_start + int(n_img), l_max)
+    n_eff = max(img_end - img_start, 0)
+    k = min(int(attention_rank), n_eff) if n_eff else 0
+    k = max(k, 1) if n_eff > 0 else 0
+
+    if n_eff == 0:
+        return torch.tensor([], device=device, dtype=torch.long)
+
+    if use_diff:
+        scores = fastv_diff_image_scores(
+            attn_avg,
+            sys_len,
+            n_img,
+            lambda_tt=lambda_tt,
+            question_row_index=question_row_index,
+        )
+    else:
+        qi = question_row_index % l_max
+        scores = attn_avg[qi, img_start:img_end]
+
+    top_local = _diverse_greedy_topk_indices(scores, image_hidden[:n_eff], k, gamma=gamma)
     return top_local + img_start
