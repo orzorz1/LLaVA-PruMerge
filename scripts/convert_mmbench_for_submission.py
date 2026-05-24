@@ -3,6 +3,26 @@ import json
 import argparse
 import pandas as pd
 
+
+def _save_submission_table(df, upload_dir, experiment):
+    xlsx_path = os.path.join(upload_dir, f"{experiment}.xlsx")
+    csv_path = os.path.join(upload_dir, f"{experiment}.csv")
+
+    # Prefer xlsx when the writer dependency exists; otherwise fall back to csv
+    # so large benchmark sweeps do not fail at the very end.
+    for engine in ("openpyxl", "xlsxwriter"):
+        try:
+            df.to_excel(xlsx_path, index=False, engine=engine)
+            print(f"[convert_mmbench] wrote {xlsx_path} with engine={engine}")
+            return
+        except ModuleNotFoundError as e:
+            print(f"[convert_mmbench] missing optional dependency for engine={engine}: {e}")
+        except ImportError as e:
+            print(f"[convert_mmbench] cannot use engine={engine}: {e}")
+
+    df.to_csv(csv_path, index=False)
+    print(f"[convert_mmbench] wrote fallback csv: {csv_path}")
+
 def get_args():
     parser = argparse.ArgumentParser()
     parser.add_argument("--annotation-file", type=str, required=True)
@@ -24,4 +44,4 @@ if __name__ == "__main__":
         pred = json.loads(pred)
         cur_df.loc[df['index'] == pred['question_id'], 'prediction'] = pred['text']
 
-    cur_df.to_excel(os.path.join(args.upload_dir, f"{args.experiment}.xlsx"), index=False, engine='openpyxl')
+    _save_submission_table(cur_df, args.upload_dir, args.experiment)

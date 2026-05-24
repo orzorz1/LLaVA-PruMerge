@@ -17,7 +17,7 @@ PART_DIR="${PART_DIR:-./playground/data/eval/vqav2/answers/${SPLIT}/${CKPT}/_fas
 export DISABLE_PRUMERGE="${DISABLE_PRUMERGE:-1}"
 
 FASTV_K="${FASTV_K:-2}"
-FASTV_R="${FASTV_R:-0.9}"
+FASTV_R="${FASTV_R:-0.5}"
 FASTV_SYS_LEN="${FASTV_SYS_LEN:-35}"
 FASTV_IMAGE_LEN="${FASTV_IMAGE_LEN:-576}"
 

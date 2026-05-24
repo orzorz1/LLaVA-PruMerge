@@ -4,13 +4,14 @@
 set -e
 ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
 cd "$ROOT"
+export PYTHONPATH="$ROOT${PYTHONPATH:+:$PYTHONPATH}"
 
 NUM_GPUS="${NUM_GPUS:-4}"
 GPU_IDS="${GPU_IDS:-}"
 MODEL_PATH="${MODEL_PATH:-liuhaotian/llava-v1.5-7b}"
 MODEL_BASE="${MODEL_BASE:-}"
 MODEL_SIZE="${MODEL_SIZE:-7b}"
-SPLIT="${SPLIT:-mmbench_dev_20230712}"
+SPLIT="${SPLIT:-mmbench_test_20230712}"
 EXPERIMENT="${EXPERIMENT:-llava-v1.5-${MODEL_SIZE}-fastv-diff}"
 MERGED_JSONL="${MERGED_JSONL:-./playground/data/eval/mmbench/answers/${SPLIT}/${EXPERIMENT}.jsonl}"
 PART_DIR="${PART_DIR:-./playground/data/eval/mmbench/answers/${SPLIT}/_fastv_diff_parallel_parts}"
@@ -22,7 +23,7 @@ FASTV_SYS_LEN="${FASTV_SYS_LEN:-35}"
 FASTV_IMAGE_LEN="${FASTV_IMAGE_LEN:-576}"
 LAMBDA_TT="${FASTV_DIFF_LAMBDA_TT:-1.0}"
 STAGE2_LAYER_OFFSET="${FASTV_DIFF_STAGE2_LAYER_OFFSET:-2}"
-STAGE2_DIVERSITY_GAMMA="${FASTV_DIFF_STAGE2_DIVERSITY_GAMMA:-0.20}"
+STAGE2_DIVERSITY_GAMMA="${FASTV_DIFF_STAGE2_DIVERSITY_GAMMA:-10.00}"
 
 mkdir -p "$(dirname "$MERGED_JSONL")" "$PART_DIR" "playground/data/eval/mmbench/answers_upload/${SPLIT}"
 rm -f "$PART_DIR"/part_*.jsonl
@@ -56,7 +57,7 @@ for i in $(seq 0 $((NUM_GPUS - 1))); do
     export CUDA_VISIBLE_DEVICES=$i
   fi
   echo "[parallel] CUDA_VISIBLE_DEVICES=${CUDA_VISIBLE_DEVICES} chunk ${i}/${NUM_GPUS}"
-  python -m llava.eval.model_vqa_mmbench_diff \
+  python "$ROOT/llava/eval/model_vqa_mmbench_diff.py" \
     "${_mb[@]}" \
     --model-path "${MODEL_PATH}" \
     --question-file "./playground/data/eval/mmbench/${SPLIT}.tsv" \
@@ -91,9 +92,11 @@ echo "[parallel] 合并到 ${MERGED_JSONL}"
 : > "${MERGED_JSONL}"
 for j in $(seq 0 $((NUM_GPUS - 1))); do cat "${PART_DIR}/part_${j}.jsonl" >> "${MERGED_JSONL}"; done
 
+# 与 MERGED_JSONL 同目录（避免 SPLIT 与自定义 MERGED_JSONL 路径不一致时找不到 jsonl）
+RESULT_DIR="$(cd "$(dirname "$MERGED_JSONL")" && pwd)"
 python scripts/convert_mmbench_for_submission.py \
   --annotation-file "./playground/data/eval/mmbench/${SPLIT}.tsv" \
-  --result-dir "./playground/data/eval/mmbench/answers/${SPLIT}" \
+  --result-dir "${RESULT_DIR}" \
   --upload-dir "./playground/data/eval/mmbench/answers_upload/${SPLIT}" \
   --experiment "${EXPERIMENT}"
 
