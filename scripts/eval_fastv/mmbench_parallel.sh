@@ -86,9 +86,10 @@ echo "[parallel] 合并到 ${MERGED_JSONL}"
 : > "${MERGED_JSONL}"
 for j in $(seq 0 $((NUM_GPUS - 1))); do cat "${PART_DIR}/part_${j}.jsonl" >> "${MERGED_JSONL}"; done
 
+RESULT_DIR="$(cd "$(dirname "$MERGED_JSONL")" && pwd)"
 python scripts/convert_mmbench_for_submission.py \
   --annotation-file "./playground/data/eval/mmbench/${SPLIT}.tsv" \
-  --result-dir "./playground/data/eval/mmbench/answers/${SPLIT}" \
+  --result-dir "${RESULT_DIR}" \
   --upload-dir "./playground/data/eval/mmbench/answers_upload/${SPLIT}" \
   --experiment "${EXPERIMENT}"
 

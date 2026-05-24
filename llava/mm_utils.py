@@ -1,6 +1,9 @@
-from PIL import Image
+from PIL import Image, ImageFile
 from io import BytesIO
 import base64
+
+# MMBench TSV base64 occasionally decodes to slightly truncated JPEGs; allow best-effort load.
+ImageFile.LOAD_TRUNCATED_IMAGES = True
 
 import torch
 from transformers import StoppingCriteria
@@ -8,7 +11,65 @@ from llava.constants import IMAGE_TOKEN_INDEX
 
 
 def load_image_from_base64(image):
-    return Image.open(BytesIO(base64.b64decode(image)))
+    """Decode a PIL image from base64. Tolerates data-URL prefix and missing padding."""
+    if isinstance(image, bytes):
+        raw = image
+    else:
+        s = str(image).strip()
+        if not s or s.lower() in ('nan', 'none'):
+            raise ValueError('MMBench image cell is empty')
+        if s.startswith('data:') and 'base64,' in s:
+            s = s.split('base64,', 1)[1].strip()
+        pad = (-len(s)) % 4
+        if pad:
+            s += '=' * pad
+        raw = base64.b64decode(s, validate=False)
+    return Image.open(BytesIO(raw))
+
+
+def resolve_mmbench_tsv_images(df):
+    """MMBench TSVs may deduplicate images: a short `image` cell is another row's `index`."""
+    import pandas as pd
+
+    if not isinstance(df, pd.DataFrame) or 'image' not in df.columns or 'index' not in df.columns:
+        return df
+
+    def norm_key(x):
+        s = str(x).strip()
+        try:
+            v = float(s)
+            if abs(v - round(v)) < 1e-9:
+                return str(int(round(v)))
+        except ValueError:
+            pass
+        return s
+
+    df = df.copy()
+    idx_list = [norm_key(x) for x in df['index']]
+    cells = []
+    for x in df['image']:
+        if x is None or (isinstance(x, float) and x != x):
+            cells.append('')
+        else:
+            cells.append(str(x).strip())
+
+    image_map = dict(zip(idx_list, cells))
+    for _ in range(len(image_map) + 2):
+        changed = False
+        for k in list(image_map.keys()):
+            v = image_map[k]
+            if len(v) <= 64 and v:
+                ref = norm_key(v)
+                if ref in image_map and ref != k:
+                    nv = image_map[ref]
+                    if nv != v:
+                        image_map[k] = nv
+                        changed = True
+        if not changed:
+            break
+
+    df['image'] = [image_map[norm_key(i)] for i in df['index']]
+    return df
 
 
 def expand2square(pil_img, background_color):

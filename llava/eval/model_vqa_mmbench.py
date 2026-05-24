@@ -10,7 +10,13 @@ from llava.constants import IMAGE_TOKEN_INDEX, DEFAULT_IMAGE_TOKEN, DEFAULT_IM_S
 from llava.conversation import conv_templates, SeparatorStyle
 from llava.model.builder import load_pretrained_model
 from llava.utils import disable_torch_init
-from llava.mm_utils import tokenizer_image_token, process_images, load_image_from_base64, get_model_name_from_path
+from llava.mm_utils import (
+    tokenizer_image_token,
+    process_images,
+    load_image_from_base64,
+    get_model_name_from_path,
+    resolve_mmbench_tsv_images,
+)
 
 from PIL import Image
 import math
@@ -59,6 +65,7 @@ def eval_model(args):
     tokenizer, model, image_processor, context_len = load_pretrained_model(model_path, args.model_base, model_name)
 
     questions = pd.read_table(os.path.expanduser(args.question_file))
+    questions = resolve_mmbench_tsv_images(questions)
     questions = get_chunk(questions, args.num_chunks, args.chunk_idx)
     answers_file = os.path.expanduser(args.answers_file)
     os.makedirs(os.path.dirname(answers_file), exist_ok=True)

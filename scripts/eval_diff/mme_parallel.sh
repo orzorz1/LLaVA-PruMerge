@@ -17,7 +17,7 @@ PART_DIR="${PART_DIR:-./playground/data/eval/MME/answers/_fastv_diff_parallel_pa
 export DISABLE_PRUMERGE=1
 
 FASTV_K="${FASTV_K:-2}"
-FASTV_R="${FASTV_R:-0.5}"
+FASTV_R="${FASTV_R:-0.95}"
 FASTV_SYS_LEN="${FASTV_SYS_LEN:-35}"
 FASTV_IMAGE_LEN="${FASTV_IMAGE_LEN:-576}"
 LAMBDA_TT="${FASTV_DIFF_LAMBDA_TT:-1.0}"
