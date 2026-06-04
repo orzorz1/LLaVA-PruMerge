@@ -2,16 +2,20 @@
 
 \subsection{Efficient Large Vision-Language Models}
 
-Large vision-language models (LVLMs) typically connect a vision encoder with a language model by projecting image features into the language-model embedding space as prefix visual tokens~\cite{liu2023llava}.
-This design makes inference cost depend on both the language-model backbone and the visual prefix length, especially for high-resolution or long visual inputs.
+The computational overhead of LVLM inference has motivated a broad range of efficiency-oriented studies. 
+Existing efforts toward efficient LVLMs generally reduce inference cost from the model side or the visual-input side. 
+On the model side, MobileVLM~\cite{chu2023mobilevlm} and MobileVLM V2~\cite{chu2024mobilevlmv2} develop mobile-friendly LVLMs by using compact language backbones, lightweight multimodal projectors, and improved training recipes. 
+TinyGPT-V~\cite{yuan2023tinygptv} follows a similar compact-model direction by combining a small language backbone with pretrained vision modules to reduce training and inference requirements. 
+Low-bit computation and inference analysis, such as GPT3.int8()~\cite{dettmers2022gpt3int8} and LLM-Viewer~\cite{yuan2024llmviewer}, further improve or characterize the deployment efficiency of large language backbones.
 
-Existing efforts toward efficient LVLMs mainly reduce model size or improve deployment efficiency.
-MobileVLM~\cite{chu2023mobilevlm, chu2024mobilevlmv2} and TinyGPT-V~\cite{yuan2023tinygptv} replace large backbones with compact language models and lightweight multimodal modules.
-GPT3.int8()~\cite{dettmers2022gpt3int8} and LLM-Viewer~\cite{yuan2024llmviewer} reduce or characterize the cost of running large language backbones through low-bit computation and inference analysis.
-Some methods instead redesign visual representations to construct compact visual inputs before language-model reasoning, such as LLaVA-UHD~\cite{xu2024llavauhd} for high-resolution image slices and LLaMA-VID~\cite{li2023llamavid} for compact long-image or video representations.
-However, compact backbones and quantization mainly reduce the cost of the language model itself, whereas representation redesign builds a new visual input format before language-model reasoning.
-Neither direction directly reduces redundancy in the visual token sequence already passed to the language model.
-This motivates visual-token-level acceleration methods that shorten the visual prefix while preserving multimodal understanding.
+On the visual-input side, another line of work constructs compact visual representations before language-model reasoning. 
+BLIP-2 uses a Q-Former with learnable queries to condense frozen vision features into compact visual-language embeddings. 
+LLaVA-UHD applies learnable-query compression to high-resolution image slices, reducing dense slice tokens before organizing them with spatial structure. 
+LLaMA-VID represents each frame with a small set of compact tokens that separately encode global context and frame-level visual information.
+Different from these resampling-based designs, FastVLM~\cite{vasu2025fastvlm} improves the visual encoder itself to produce fewer but more informative visual tokens for efficient LVLM inference.
+Although these methods improve LVLM efficiency by changing the model architecture, deployment strategy, or visual input representation, they do not explicitly remove redundant visual information from the visual sequence processed during language-model reasoning. 
+Visual token pruning provides a more direct route by removing redundant image tokens during inference while preserving multimodal understanding.
+
 
 
 
@@ -62,6 +66,10 @@ yuan2023tinygptv [TinyGPT-V: Efficient Multimodal Large Language Model via Small
 dettmers2022gpt3int8 [GPT3.int8(): 8-bit Matrix Multiplication for Transformers at Scale]
 
 yuan2024llmviewer [LLM Inference Unveiled: Survey and Roofline Model Insights]
+
+li2023blip2 [BLIP-2: Bootstrapping Language-Image Pre-training with Frozen Image Encoders and Large Language Models]
+
+vasu2025fastvlm [FastVLM: Efficient Vision Encoding for Vision Language Models]
 
 xu2024llavauhd [LLaVA-UHD: An LMM Perceiving Any Aspect Ratio and High-Resolution Images]
 
