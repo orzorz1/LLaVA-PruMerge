@@ -17,6 +17,46 @@ from transformers.models.llama.modeling_llama import LlamaModel, logger
 
 from .fastv_diff import fastv_image_topk_indices_diverse
 
+# 三阶段剪枝：在 layer 执行完成后剪枝（layer 从 0 计数）
+# key = 最终保留视觉 token 数；value = [(layer, target_keep), ...]
+_FASTV_PRUNE_SCHEDULES = {
+    20: [(2, 66), (6, 34), (15, 20)],
+    28: [(2, 246), (6, 54), (15, 28)],
+    60: [(2, 238), (6, 108), (15, 60)],
+    118: [(2, 300), (6, 200), (15, 118)],
+    181: [(2, 392), (6, 266), (15, 181)],
+}
+# _FASTV_PRUNE_SCHEDULES = {
+#     20:  [(2, 102), (8, 34),  (19, 20)],    # 等效 64
+#     28:  [(2, 251), (8, 54),  (19, 28)],    # 等效 96
+#     60:  [(2, 253), (8, 108), (19, 60)],    # 等效 128
+#     118: [(2, 308), (8, 200), (19, 118)],   # 等效 192
+#     181: [(2, 394), (8, 266), (19, 181)],   # 等效 256
+# }
+# RETAIN_TOKN 配置名 → 上表 key（脚本 KEEP_TOKENS=64 等价于最终 20）
+_FASTV_PRUNE_SCHEDULE_ALIASES = {64: 20, 96: 28, 128: 60, 192: 118, 256: 181}
+
+# _FASTV_PRUNE_SCHEDULES = {
+#     33:  [(2, 67),  (6, 35),  (15, 33)],    # 等效 64
+#     49:  [(2, 242), (6, 55),  (15, 49)],    # 等效 96
+#     81:  [(2, 236), (6, 111), (15, 81)],    # 等效 128
+#     141: [(2, 303), (6, 199), (15, 141)],   # 等效 192
+#     205: [(2, 390), (6, 267), (15, 205)],   # 等效 256
+# }
+#
+# # RETAIN_TOKN 配置名 → 上表 key
+# _FASTV_PRUNE_SCHEDULE_ALIASES = {
+#     64: 33,
+#     96: 49,
+#     128: 81,
+#     192: 141,
+#     256: 205,
+# }
+
+def resolve_fastv_prune_schedule(keep_tokens: int):
+    key = _FASTV_PRUNE_SCHEDULE_ALIASES.get(int(keep_tokens), int(keep_tokens))
+    return _FASTV_PRUNE_SCHEDULES.get(key)
+
 
 def patch_llama_rotary_emb_for_fastv(llama_inner: LlamaModel, rope_table_len: int = 1000) -> None:
     """对齐 FastV 官方思路 + 处理长 prompt。
@@ -74,6 +114,7 @@ class LlamaModelFastVDiff(LlamaModel):
         self.fastv_diff_lambda_tt = 1.0
         self.fastv_diff_stage2_layer_offset = 2
         self.fastv_diff_stage2_diversity_gamma = 0.20
+        self.fastv_prune_schedule = None
 
     def forward(
         self,
@@ -195,11 +236,15 @@ class LlamaModelFastVDiff(LlamaModel):
         STAGE2_LAYER = min(len(self.layers) - 1, AGG_LAYER + stage2_offset) if use_two_stage else AGG_LAYER
         device = input_ids.device if input_ids is not None else inputs_embeds.device
 
+        prune_schedule = getattr(self, "fastv_prune_schedule", None)
+        prune_map = {int(layer): int(target) for layer, target in prune_schedule} if prune_schedule else None
+
         layer_outputs = None
         # 每条序列开始前清掉；若剪枝后需要扩大 RoPE 表长度，会在下面写入最大位置
         self._fastv_rope_index_ub = None
         current_n_img = None
         stage2_enabled = False
+        cur_attn_mask = attention_mask
 
         def _prune_image_tokens(last_layer_attention_avg, cur_hidden_states, n_img, target_keep):
             nonlocal position_ids
@@ -265,6 +310,16 @@ class LlamaModelFastVDiff(LlamaModel):
                     attention_mask,
                     position_ids,
                     None,
+                )
+            elif prune_map is not None:
+                layer_out_att = output_attentions or (idx in prune_map)
+                layer_outputs = decoder_layer(
+                    hidden_states,
+                    attention_mask=cur_attn_mask,
+                    position_ids=position_ids,
+                    past_key_value=past_key_value,
+                    output_attentions=layer_out_att,
+                    use_cache=use_cache,
                 )
             else:
                 # 两阶段剪枝：
@@ -335,6 +390,22 @@ class LlamaModelFastVDiff(LlamaModel):
 
             hidden_states = layer_outputs[0]
 
+            if prune_map is not None and idx in prune_map:
+                last_layer_attention_avg = torch.mean(layer_outputs[1], dim=1)[0]
+                n_img = current_n_img if current_n_img is not None else IMAGE_TOKEN_LENGTH
+                max_img_span = max(0, hidden_states.shape[1] - SYS_LENGTH)
+                n_img = max(1, min(int(n_img), max_img_span))
+                target_keep = prune_map[idx]
+                if target_keep < n_img:
+                    hidden_states, cur_attn_mask, current_n_img = _prune_image_tokens(
+                        last_layer_attention_avg,
+                        hidden_states,
+                        n_img,
+                        target_keep,
+                    )
+                else:
+                    current_n_img = n_img
+
             if use_cache:
                 next_decoder_cache += (layer_outputs[-1],)
 
@@ -385,7 +456,14 @@ def configure_llama_fastv_diff(
     llama_inner.fast_v_agg_layer = fastv_k
     llama_inner.fast_v_sys_length = sys_len
     llama_inner.fast_v_image_token_length = image_len
-    llama_inner.fast_v_attention_rank = max(1, int(round(image_len * (1.0 - fastv_r))))
+    keep_tokens = max(1, int(round(image_len * (1.0 - fastv_r))))
+    schedule = resolve_fastv_prune_schedule(keep_tokens)
+    if schedule is not None:
+        llama_inner.fastv_prune_schedule = schedule
+        llama_inner.fast_v_attention_rank = int(schedule[-1][1])
+    else:
+        llama_inner.fastv_prune_schedule = None
+        llama_inner.fast_v_attention_rank = keep_tokens
     llama_inner.fast_v_rope_positions_after_prune = rope_positions_after_prune
     llama_inner.use_fastv_diff = bool(use_fastv_diff)
     llama_inner.fastv_diff_lambda_tt = float(fastv_diff_lambda_tt)

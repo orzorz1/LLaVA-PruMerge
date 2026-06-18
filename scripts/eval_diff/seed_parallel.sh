@@ -1,28 +1,73 @@
 #!/usr/bin/env bash
-# SEED-Bench：多卡并行 model_vqa_loader_diff，合并后 convert_seed_for_submission（含本地准确率）。
-#   NUM_GPUS=8 bash scripts/eval_diff/seed_parallel.sh
+# SEED-Bench：多卡并行 model_vqa_loader_diff，合并后 convert_seed_for_submission。
+#
+# 直接跑（默认 13B + keep=64 + 3 卡）：
+#   bash scripts/eval_diff/seed_parallel.sh
+#
+# 单卡 / 指定 keep：
+#   NUM_GPUS=1 GPU_IDS=0 KEEP_TOKENS=128 bash scripts/eval_diff/seed_parallel.sh
+#
+# 可选环境变量：NUM_GPUS, GPU_IDS, MODEL_PATH, MODEL_BASE, KEEP_TOKENS, FASTV_R,
+#   CKPT, MERGED_JSONL, UPLOAD_JSONL, PART_DIR, FASTV_K, FASTV_SYS_LEN, FASTV_IMAGE_LEN,
+#   FASTV_DIFF_LAMBDA_TT, FASTV_DIFF_STAGE2_LAYER_OFFSET, FASTV_DIFF_STAGE2_DIVERSITY_GAMMA
 
-set -e
+set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
 cd "$ROOT"
-
-NUM_GPUS="${NUM_GPUS:-4}"
-GPU_IDS="${GPU_IDS:-}"
-MODEL_PATH="${MODEL_PATH:-liuhaotian/llava-v1.5-7b}"
-MODEL_BASE="${MODEL_BASE:-}"
-CKPT="${CKPT:-llava-v1.5-7b-fastv-diff}"
-MERGED_JSONL="${MERGED_JSONL:-./playground/data/eval/seed_bench/answers/${CKPT}/merge.jsonl}"
-UPLOAD_JSONL="${UPLOAD_JSONL:-./playground/data/eval/seed_bench/answers_upload/${CKPT}.jsonl}"
-PART_DIR="${PART_DIR:-./playground/data/eval/seed_bench/answers/${CKPT}/_fastv_diff_parallel_parts}"
+export PYTHONPATH="${ROOT}${PYTHONPATH:+:${PYTHONPATH}}"
 export DISABLE_PRUMERGE=1
 
+NUM_GPUS="${NUM_GPUS:-3}"
+GPU_IDS="${GPU_IDS:-}"
+MODEL_PATH="${MODEL_PATH:-/root/autodl-tmp/LLaVA-PruMerge/checkpoints/llava-v1.5-13b}"
+MODEL_BASE="${MODEL_BASE:-}"
+
+KEEP_TOKENS="${KEEP_TOKENS:-64}"
 FASTV_K="${FASTV_K:-2}"
-FASTV_R="${FASTV_R:-0.9}"
 FASTV_SYS_LEN="${FASTV_SYS_LEN:-35}"
 FASTV_IMAGE_LEN="${FASTV_IMAGE_LEN:-576}"
 LAMBDA_TT="${FASTV_DIFF_LAMBDA_TT:-1.0}"
 STAGE2_LAYER_OFFSET="${FASTV_DIFF_STAGE2_LAYER_OFFSET:-2}"
-STAGE2_DIVERSITY_GAMMA="${FASTV_DIFF_STAGE2_DIVERSITY_GAMMA:-1.00}"
+STAGE2_DIVERSITY_GAMMA="${FASTV_DIFF_STAGE2_DIVERSITY_GAMMA:-2.50}"
+
+if [[ -z "${FASTV_R:-}" ]]; then
+  FASTV_R="$(awk -v keep="${KEEP_TOKENS}" -v total="${FASTV_IMAGE_LEN}" \
+    'BEGIN { printf "%.10f", 1.0 - keep / total }')"
+fi
+
+CKPT="${CKPT:-diff_seed_keep${KEEP_TOKENS}}"
+MERGED_JSONL="${MERGED_JSONL:-./playground/data/eval/seed_bench/answers/${CKPT}/merge.jsonl}"
+UPLOAD_JSONL="${UPLOAD_JSONL:-./playground/data/eval/seed_bench/answers_upload/${CKPT}.jsonl}"
+PART_DIR="${PART_DIR:-./playground/data/eval/seed_bench/answers/${CKPT}/_parts}"
+
+QUESTION_FILE="./playground/data/eval/seed_bench/llava-seed-bench.jsonl"
+IMAGE_FOLDER="./playground/data/eval/seed_bench"
+ANNOTATION_FILE="./playground/data/eval/seed_bench/SEED-Bench.json"
+
+if ! [[ "${KEEP_TOKENS}" =~ ^[0-9]+$ ]] || (( KEEP_TOKENS <= 0 || KEEP_TOKENS >= FASTV_IMAGE_LEN )); then
+  echo "[parallel] 错误：KEEP_TOKENS=${KEEP_TOKENS} 须满足 0 < keep < ${FASTV_IMAGE_LEN}" >&2
+  exit 1
+fi
+
+if [[ ! -f "${QUESTION_FILE}" ]]; then
+  echo "[parallel] 错误：缺少 ${QUESTION_FILE}" >&2
+  exit 1
+fi
+if [[ ! -f "${ANNOTATION_FILE}" ]]; then
+  echo "[parallel] 错误：缺少 ${ANNOTATION_FILE}" >&2
+  exit 1
+fi
+if [[ ! -d "${IMAGE_FOLDER}" ]]; then
+  echo "[parallel] 错误：缺少图像目录 ${IMAGE_FOLDER}" >&2
+  exit 1
+fi
+
+echo "[parallel] SEED diff eval"
+echo "[parallel]   MODEL_PATH=${MODEL_PATH}"
+echo "[parallel]   NUM_GPUS=${NUM_GPUS} GPU_IDS=${GPU_IDS:-<0..$((NUM_GPUS - 1))>}"
+echo "[parallel]   KEEP_TOKENS=${KEEP_TOKENS} FASTV_R=${FASTV_R}"
+echo "[parallel]   CKPT=${CKPT}"
+echo "[parallel]   lambda_tt=${LAMBDA_TT} stage2_offset=${STAGE2_LAYER_OFFSET} gamma=${STAGE2_DIVERSITY_GAMMA}"
 
 mkdir -p "$(dirname "$MERGED_JSONL")" "$(dirname "$UPLOAD_JSONL")" "$PART_DIR"
 rm -f "$PART_DIR"/part_*.jsonl
@@ -41,7 +86,7 @@ trap '_parallel_kill_workers; exit 143' TERM
 if [[ -n "$GPU_IDS" ]]; then
   IFS=',' read -ra _GPU_ARR <<< "$GPU_IDS"
   if [[ ${#_GPU_ARR[@]} -ne "$NUM_GPUS" ]]; then
-    echo "[parallel] 错误：GPU_IDS 须有 ${NUM_GPUS} 个编号" >&2
+    echo "[parallel] 错误：GPU_IDS 须有 ${NUM_GPUS} 个编号（当前 ${#_GPU_ARR[@]} 个）：${GPU_IDS}" >&2
     exit 1
   fi
 fi
@@ -59,8 +104,8 @@ for i in $(seq 0 $((NUM_GPUS - 1))); do
   python -m llava.eval.model_vqa_loader_diff \
     "${_mb[@]}" \
     --model-path "${MODEL_PATH}" \
-    --question-file ./playground/data/eval/seed_bench/llava-seed-bench.jsonl \
-    --image-folder ./playground/data/eval/seed_bench \
+    --question-file "${QUESTION_FILE}" \
+    --image-folder "${IMAGE_FOLDER}" \
     --answers-file "${PART_DIR}/part_${i}.jsonl" \
     --temperature 0 \
     --conv-mode vicuna_v1 \
@@ -81,19 +126,28 @@ set +e
 for pid in "${pids[@]}"; do
   wait "$pid"
   s=$?
-  if [[ $s -ne 0 ]]; then wait_fail=$s; echo "[parallel] worker exit=${s}"; break; fi
+  if [[ $s -ne 0 ]]; then
+    wait_fail=$s
+    echo "[parallel] worker pid=${pid} exit=${s}" >&2
+    break
+  fi
 done
 set -e
-if [[ $wait_fail -ne 0 ]]; then _parallel_kill_workers; exit "$wait_fail"; fi
+if [[ $wait_fail -ne 0 ]]; then
+  _parallel_kill_workers
+  exit "$wait_fail"
+fi
 trap - INT TERM
 
 echo "[parallel] 合并到 ${MERGED_JSONL}"
 : > "${MERGED_JSONL}"
-for j in $(seq 0 $((NUM_GPUS - 1))); do cat "${PART_DIR}/part_${j}.jsonl" >> "${MERGED_JSONL}"; done
+for j in $(seq 0 $((NUM_GPUS - 1))); do
+  cat "${PART_DIR}/part_${j}.jsonl" >> "${MERGED_JSONL}"
+done
 
 python scripts/convert_seed_for_submission.py \
-  --annotation-file ./playground/data/eval/seed_bench/SEED-Bench.json \
+  --annotation-file "${ANNOTATION_FILE}" \
   --result-file "${MERGED_JSONL}" \
   --result-upload-file "${UPLOAD_JSONL}"
 
-echo "[parallel] 完成。上传：${UPLOAD_JSONL}"
+echo "[parallel] 完成。merge=${MERGED_JSONL} upload=${UPLOAD_JSONL}"

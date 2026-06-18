@@ -199,7 +199,7 @@ if __name__ == "__main__":
     parser.add_argument(
         "--fastv-rope-positions-after-prune",
         type=str,
-        default="relative",
+        default="absolute",
         choices=("relative", "absolute"),
     )
     parser.add_argument("--no-fastv-diff", action="store_true")

@@ -1,0 +1,11 @@
+Category: adversarial, # samples: 10
+TP	FP	TN	FN	
+4	4	1	1
+Accuracy: 0.5
+Precision: 0.5
+Recall: 0.8
+F1 score: 0.6153846153846154
+Yes ratio: 0.8
+0.615, 0.500, 0.500, 0.800, 0.800
+====================================
+Category: random, # samples: 0

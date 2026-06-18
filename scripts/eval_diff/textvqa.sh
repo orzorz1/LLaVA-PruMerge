@@ -16,7 +16,7 @@ FASTV_SYS_LEN="${FASTV_SYS_LEN:-35}"
 # 视觉 token 总数；LLaVA-1.5 336 分辨率通常为 576。
 FASTV_IMAGE_LEN="${FASTV_IMAGE_LEN:-576}"
 # 双差分里图像内部项 c 的权重：score = lambda_tt * c + r。
-FASTV_DIFF_LAMBDA_TT="${FASTV_DIFF_LAMBDA_TT:-1.0}"
+FASTV_DIFF_LAMBDA_TT="${FASTV_DIFF_LAMBDA_TT:-0.3}"
 # 第二阶段层偏移；第二阶段实际层号 = FASTV_K + offset。若为 0，则关闭第二阶段，直接单阶段压缩。
 FASTV_DIFF_STAGE2_LAYER_OFFSET="${FASTV_DIFF_STAGE2_LAYER_OFFSET:-2}"
 # diversity-aware greedy 的去重惩罚强度，当前第一、第二阶段共用，越大越避免重复。

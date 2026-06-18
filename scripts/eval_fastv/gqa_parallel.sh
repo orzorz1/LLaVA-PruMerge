@@ -86,9 +86,6 @@ echo "[parallel] 合并到 ${MERGED_JSONL}"
 for j in $(seq 0 $((NUM_GPUS - 1))); do cat "${PART_DIR}/part_${j}.jsonl" >> "${MERGED_JSONL}"; done
 
 python scripts/convert_gqa_for_eval.py --src "$MERGED_JSONL" --dst "${GQADIR}/testdev_balanced_predictions.json"
-(
-  cd "$GQADIR"
-  python eval/eval.py --tier testdev_balanced
-)
+bash scripts/gqa_eval/run_eval.sh
 
 echo "[parallel] 完成。"
