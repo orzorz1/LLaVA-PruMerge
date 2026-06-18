@@ -11,7 +11,7 @@ GPU_IDS="${GPU_IDS:-}"
 MODEL_PATH="${MODEL_PATH:-liuhaotian/llava-v1.5-7b}"
 MODEL_BASE="${MODEL_BASE:-}"
 MODEL_SIZE="${MODEL_SIZE:-7b}"
-SPLIT="${SPLIT:-mmbench_test_20230712}"
+SPLIT="${SPLIT:-mmbench_dev_20230712}"
 EXPERIMENT="${EXPERIMENT:-llava-v1.5-${MODEL_SIZE}-fastv-diff}"
 MERGED_JSONL="${MERGED_JSONL:-./playground/data/eval/mmbench/answers/${SPLIT}/${EXPERIMENT}.jsonl}"
 PART_DIR="${PART_DIR:-./playground/data/eval/mmbench/answers/${SPLIT}/_fastv_diff_parallel_parts}"
@@ -23,7 +23,9 @@ FASTV_SYS_LEN="${FASTV_SYS_LEN:-35}"
 FASTV_IMAGE_LEN="${FASTV_IMAGE_LEN:-576}"
 LAMBDA_TT="${FASTV_DIFF_LAMBDA_TT:-0.3}"
 STAGE2_LAYER_OFFSET="${FASTV_DIFF_STAGE2_LAYER_OFFSET:-2}"
-STAGE2_DIVERSITY_GAMMA="${FASTV_DIFF_STAGE2_DIVERSITY_GAMMA:-10.00}"
+STAGE2_DIVERSITY_GAMMA="${FASTV_DIFF_STAGE2_DIVERSITY_GAMMA:-3.00}"
+FASTV_ROPE_POSITIONS="${FASTV_ROPE_POSITIONS:-absolute}"
+FASTV_ROPE_TABLE_LEN="${FASTV_ROPE_TABLE_LEN:-1000}"
 
 mkdir -p "$(dirname "$MERGED_JSONL")" "$PART_DIR" "playground/data/eval/mmbench/answers_upload/${SPLIT}"
 rm -f "$PART_DIR"/part_*.jsonl
@@ -69,6 +71,8 @@ for i in $(seq 0 $((NUM_GPUS - 1))); do
     --fastv-r "${FASTV_R}" \
     --fastv-sys-len "${FASTV_SYS_LEN}" \
     --fastv-image-len "${FASTV_IMAGE_LEN}" \
+    --fastv-rope-positions-after-prune "${FASTV_ROPE_POSITIONS}" \
+    --fastv-rope-table-len "${FASTV_ROPE_TABLE_LEN}" \
     --fastv-diff-lambda-tt "${LAMBDA_TT}" \
     --fastv-diff-stage2-layer-offset "${STAGE2_LAYER_OFFSET}" \
     --fastv-diff-stage2-diversity-gamma "${STAGE2_DIVERSITY_GAMMA}" \
@@ -99,5 +103,25 @@ python scripts/convert_mmbench_for_submission.py \
   --result-dir "${RESULT_DIR}" \
   --upload-dir "./playground/data/eval/mmbench/answers_upload/${SPLIT}" \
   --experiment "${EXPERIMENT}"
+
+MMBENCH_TSV="./playground/data/eval/mmbench/${SPLIT}.tsv"
+METRIC_TXT="${METRIC_TXT:-${MERGED_JSONL%.jsonl}_metric.txt}"
+
+if [[ -f "${MMBENCH_TSV}" ]] && python - "${MMBENCH_TSV}" <<'PY'
+import sys
+import pandas as pd
+
+tsv = sys.argv[1]
+cols = pd.read_table(tsv, nrows=1).columns
+raise SystemExit(0 if "answer" in cols else 1)
+PY
+then
+  echo "[parallel] 本地评测：${MMBENCH_TSV}"
+  python scripts/eval_mmbench_local.py \
+    --tsv "${MMBENCH_TSV}" \
+    --result "${MERGED_JSONL}" | tee "${METRIC_TXT}"
+else
+  echo "[parallel] 跳过本地评测（${MMBENCH_TSV} 无 answer 列或未找到 TSV）" >&2
+fi
 
 echo "[parallel] 完成。"

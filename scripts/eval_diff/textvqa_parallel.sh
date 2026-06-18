@@ -35,6 +35,8 @@ LAMBDA_TT="${FASTV_DIFF_LAMBDA_TT:-0.3}"
 STAGE2_LAYER_OFFSET="${FASTV_DIFF_STAGE2_LAYER_OFFSET:-2}"
 # diversity-aware greedy 的去重惩罚强度，当前第一、第二阶段共用，越大越避免重复。
 STAGE2_DIVERSITY_GAMMA="${FASTV_DIFF_STAGE2_DIVERSITY_GAMMA:-1.00}"
+FASTV_ROPE_POSITIONS="${FASTV_ROPE_POSITIONS:-absolute}"
+FASTV_ROPE_TABLE_LEN="${FASTV_ROPE_TABLE_LEN:-1000}"
 
 mkdir -p "$PART_DIR"
 rm -f "$PART_DIR"/part_*.jsonl
@@ -83,6 +85,8 @@ for i in $(seq 0 $((NUM_GPUS - 1))); do
     --fastv-r "${FASTV_R}" \
     --fastv-sys-len "${FASTV_SYS_LEN}" \
     --fastv-image-len "${FASTV_IMAGE_LEN}" \
+    --fastv-rope-positions-after-prune "${FASTV_ROPE_POSITIONS}" \
+    --fastv-rope-table-len "${FASTV_ROPE_TABLE_LEN}" \
     --fastv-diff-lambda-tt "${LAMBDA_TT}" \
     --fastv-diff-stage2-layer-offset "${STAGE2_LAYER_OFFSET}" \
     --fastv-diff-stage2-diversity-gamma "${STAGE2_DIVERSITY_GAMMA}" \
