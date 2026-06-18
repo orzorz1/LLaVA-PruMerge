@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# 运行 diff 的 6 个核心 benchmark（MMBench/MME/POPE/SQA/TextVQA/VQAv2）
-# 在 3 个保留 token 数（默认 192/128/64）下顺序执行，共 18 个实验。
+# 运行 diff 的核心 benchmark（MMBench/MME/POPE/GQA/SQA/TextVQA/VQAv2/SEED）
+# 在 3 个保留 token 数（默认 192/128/64）下顺序执行；TASKS 全选时共 24 个实验。
 #
 # 默认：
 #   NUM_GPUS=4
@@ -24,9 +24,9 @@ mkdir -p "${OUTPUT_DIR}"
 
 export PYTHONPATH="${ROOT}${PYTHONPATH:+:${PYTHONPATH}}"
 
-NUM_GPUS="${NUM_GPUS:-8}"
-GPU_IDS="${GPU_IDS:-}"
-KEEP_TOKENS="${KEEP_TOKENS:-64 128 192}"
+NUM_GPUS="${NUM_GPUS:-4}"
+GPU_IDS="${GPU_IDS:-4,5,6,7}"
+KEEP_TOKENS="${KEEP_TOKENS:-192 64 128}"
 KEEP_TOKENS="${KEEP_TOKENS//,/ }"
 
 MODEL_PATH="${MODEL_PATH:-liuhaotian/llava-v1.5-7b}"
@@ -36,11 +36,13 @@ FASTV_K="${FASTV_K:-2}"
 FASTV_SYS_LEN="${FASTV_SYS_LEN:-35}"
 FASTV_IMAGE_LEN="${FASTV_IMAGE_LEN:-576}"
 FASTV_DIFF_LAMBDA_TT="${FASTV_DIFF_LAMBDA_TT:-1.0}"
-FASTV_DIFF_STAGE2_LAYER_OFFSET="${FASTV_DIFF_STAGE2_LAYER_OFFSET:-2}"
-FASTV_DIFF_STAGE2_DIVERSITY_GAMMA="${FASTV_DIFF_STAGE2_DIVERSITY_GAMMA:-1.00}"
+FASTV_DIFF_STAGE2_LAYER_OFFSET="${FASTV_DIFF_STAGE2_LAYER_OFFSET:-}"
+FASTV_DIFF_STAGE2_DIVERSITY_GAMMA="${FASTV_DIFF_STAGE2_DIVERSITY_GAMMA:-0.20}"
 
-#TASKS=(mmbench mme pope sqa textvqa vqav2)
-TASKS=(mmbench)
+#TASKS=(mmbench mme pope gqa sqa textvqa vqav2 seed)
+#TASKS=(mmbench)
+TASKS=(sqa)
+#TASKS=(sqa)
 FAIL=0
 
 calc_fastv_r() {
@@ -121,6 +123,28 @@ run_one() {
           bash scripts/eval_diff/pope_parallel.sh
       ) >"${log_file}" 2>&1
       ;;
+    gqa)
+      (
+        cd "${ROOT}" && \
+        env \
+          NUM_GPUS="${NUM_GPUS}" \
+          GPU_IDS="${GPU_IDS}" \
+          MODEL_PATH="${MODEL_PATH}" \
+          MODEL_BASE="${MODEL_BASE}" \
+          FASTV_K="${FASTV_K}" \
+          FASTV_R="${fastv_r}" \
+          FASTV_SYS_LEN="${FASTV_SYS_LEN}" \
+          FASTV_IMAGE_LEN="${FASTV_IMAGE_LEN}" \
+          FASTV_DIFF_LAMBDA_TT="${FASTV_DIFF_LAMBDA_TT}" \
+          FASTV_DIFF_STAGE2_LAYER_OFFSET="${FASTV_DIFF_STAGE2_LAYER_OFFSET}" \
+          FASTV_DIFF_STAGE2_DIVERSITY_GAMMA="${FASTV_DIFF_STAGE2_DIVERSITY_GAMMA}" \
+          SPLIT="llava_gqa_testdev_balanced" \
+          CKPT="${tag}" \
+          MERGED_JSONL="./playground/data/eval/gqa/answers/llava_gqa_testdev_balanced/${tag}/merge.jsonl" \
+          PART_DIR="./playground/data/eval/gqa/answers/llava_gqa_testdev_balanced/${tag}/_parts" \
+          bash scripts/eval_diff/gqa_parallel.sh
+      ) >"${log_file}" 2>&1
+      ;;
     sqa)
       (
         cd "${ROOT}" && \
@@ -182,6 +206,29 @@ run_one() {
           MERGED_JSONL="./playground/data/eval/vqav2/answers/llava_vqav2_mscoco_test-dev2015/${tag}/merge.jsonl" \
           PART_DIR="./playground/data/eval/vqav2/answers/llava_vqav2_mscoco_test-dev2015/${tag}/_parts" \
           bash scripts/eval_diff/vqav2_parallel.sh
+      ) >"${log_file}" 2>&1
+      ;;
+    seed)
+      (
+        cd "${ROOT}" && \
+        env \
+          NUM_GPUS="${NUM_GPUS}" \
+          GPU_IDS="${GPU_IDS}" \
+          MODEL_PATH="${MODEL_PATH}" \
+          MODEL_BASE="${MODEL_BASE}" \
+          KEEP_TOKENS="${keep}" \
+          FASTV_K="${FASTV_K}" \
+          FASTV_R="${fastv_r}" \
+          FASTV_SYS_LEN="${FASTV_SYS_LEN}" \
+          FASTV_IMAGE_LEN="${FASTV_IMAGE_LEN}" \
+          FASTV_DIFF_LAMBDA_TT="${FASTV_DIFF_LAMBDA_TT}" \
+          FASTV_DIFF_STAGE2_LAYER_OFFSET="${FASTV_DIFF_STAGE2_LAYER_OFFSET}" \
+          FASTV_DIFF_STAGE2_DIVERSITY_GAMMA="${FASTV_DIFF_STAGE2_DIVERSITY_GAMMA}" \
+          CKPT="${tag}" \
+          MERGED_JSONL="./playground/data/eval/seed_bench/answers/${tag}/merge.jsonl" \
+          UPLOAD_JSONL="./playground/data/eval/seed_bench/answers_upload/${tag}.jsonl" \
+          PART_DIR="./playground/data/eval/seed_bench/answers/${tag}/_parts" \
+          bash scripts/eval_diff/seed_parallel.sh
       ) >"${log_file}" 2>&1
       ;;
     *)

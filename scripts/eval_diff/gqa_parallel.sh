@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # GQA testdev_balanced：多卡并行 model_vqa_loader_diff，合并后本地 eval。
 #   NUM_GPUS=4 bash scripts/eval_diff/gqa_parallel.sh
-# 需已按 docs/Evaluation.md 配置 gqa/data（含 eval/eval.py，必要时已替换 gist 版 eval.py）。
+# 需已按 docs/Evaluation.md 配置 gqa/data（images、questions1.2 等）；算分用 scripts/gqa_eval/eval_llava.py（无需 sceneGraphs）。
 
 set -e
 ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
@@ -22,7 +22,7 @@ FASTV_K="${FASTV_K:-2}"
 FASTV_R="${FASTV_R:-0.9}"
 FASTV_SYS_LEN="${FASTV_SYS_LEN:-35}"
 FASTV_IMAGE_LEN="${FASTV_IMAGE_LEN:-576}"
-LAMBDA_TT="${FASTV_DIFF_LAMBDA_TT:-1.0}"
+LAMBDA_TT="${FASTV_DIFF_LAMBDA_TT:-0.3}"
 STAGE2_LAYER_OFFSET="${FASTV_DIFF_STAGE2_LAYER_OFFSET:-2}"
 STAGE2_DIVERSITY_GAMMA="${FASTV_DIFF_STAGE2_DIVERSITY_GAMMA:-1.00}"
 
@@ -94,9 +94,6 @@ echo "[parallel] 合并到 ${MERGED_JSONL}"
 for j in $(seq 0 $((NUM_GPUS - 1))); do cat "${PART_DIR}/part_${j}.jsonl" >> "${MERGED_JSONL}"; done
 
 python scripts/convert_gqa_for_eval.py --src "$MERGED_JSONL" --dst "${GQADIR}/testdev_balanced_predictions.json"
-(
-  cd "$GQADIR"
-  python eval/eval.py --tier testdev_balanced
-)
+bash scripts/gqa_eval/run_eval.sh
 
 echo "[parallel] 完成。"

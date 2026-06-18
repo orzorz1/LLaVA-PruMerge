@@ -16,10 +16,10 @@ PART_DIR="${PART_DIR:-./playground/data/eval/vizwiz/answers/_fastv_diff_parallel
 export DISABLE_PRUMERGE=1
 
 FASTV_K="${FASTV_K:-2}"
-FASTV_R="${FASTV_R:-0.9}"
+FASTV_R="${FASTV_R:-0.5556}"
 FASTV_SYS_LEN="${FASTV_SYS_LEN:-35}"
 FASTV_IMAGE_LEN="${FASTV_IMAGE_LEN:-576}"
-LAMBDA_TT="${FASTV_DIFF_LAMBDA_TT:-1.0}"
+LAMBDA_TT="${FASTV_DIFF_LAMBDA_TT:-0.3}"
 STAGE2_LAYER_OFFSET="${FASTV_DIFF_STAGE2_LAYER_OFFSET:-2}"
 STAGE2_DIVERSITY_GAMMA="${FASTV_DIFF_STAGE2_DIVERSITY_GAMMA:-1.00}"
 
@@ -94,5 +94,20 @@ python scripts/convert_vizwiz_for_submission.py \
   --annotation-file ./playground/data/eval/vizwiz/llava_test.jsonl \
   --result-file "${MERGED_JSONL}" \
   --result-upload-file "${UPLOAD_JSON}"
+
+VQA_GT_FILE="${VQA_GT_FILE:-./playground/data/eval/vizwiz/VQA_test.json}"
+METRIC_TXT="${METRIC_TXT:-${MERGED_JSONL%.jsonl}_metric.txt}"
+EVAL_REPORT="${EVAL_REPORT:-${MERGED_JSONL%.jsonl}_eval_report.json}"
+
+if [[ -f "${VQA_GT_FILE}" ]]; then
+  echo "[parallel] 本地评测：${VQA_GT_FILE}"
+  TQDM_DISABLE=1 python playground/data/eval/vizwiz/eval_vqa.py \
+    --gt-file "${VQA_GT_FILE}" \
+    --result-file "${UPLOAD_JSON}" \
+    --split test \
+    --save-report "${EVAL_REPORT}" | tee "${METRIC_TXT}"
+else
+  echo "[parallel] 未找到 ${VQA_GT_FILE}，跳过本地准确率（可将 VQA_test.json 放到 playground/data/eval/vizwiz/）" >&2
+fi
 
 echo "[parallel] 完成。上传：${UPLOAD_JSON}"

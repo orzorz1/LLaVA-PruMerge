@@ -47,7 +47,7 @@ NUM_GPUS=4 bash scripts/eval_diff/textvqa_parallel.sh
 |------|------|
 | `vqav2_parallel.sh` | 合并 → `convert_vqav2_for_submission.py`；可选 **`SPLIT`**、**`CKPT`**（与 `answers_upload` 目录一致） |
 | `gqa_parallel.sh` | 合并 → `convert_gqa_for_eval.py` → `gqa/data/eval/eval.py`；需已配置 GQA 数据与 gist 版 `eval.py`（见 `docs/Evaluation.md`） |
-| `vizwiz_parallel.sh` | 合并 → `convert_vizwiz_for_submission.py`；可选 **`UPLOAD_JSON`** |
+| `vizwiz_parallel.sh` | 合并 → `convert_vizwiz_for_submission.py` → 本地 `eval_vqa.py`（需 `VQA_test.json`）；可选 **`UPLOAD_JSON`** |
 | `pope_parallel.sh` | 合并 → `eval_pope.py` |
 | `mme_parallel.sh` | 合并 → `MME/convert_answer_to_mme.py` → `eval_tool/calculation.py`；**`EXPERIMENT`** 决定 `answers/<name>.jsonl` 与结果目录名 |
 | `seed_parallel.sh` | 合并 → `convert_seed_for_submission.py`；**`CKPT`** 用于子目录与上传文件名 |

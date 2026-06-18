@@ -29,7 +29,7 @@ def load_pretrained_model_diff(
     fastv_sys_len=35,
     fastv_image_len=576,
     fastv_rope_table_len=1000,
-    fastv_rope_positions_after_prune="relative",
+    fastv_rope_positions_after_prune="absolute",
     use_fastv_diff=True,
     fastv_diff_lambda_tt=1.0,
     fastv_diff_stage2_layer_offset=2,

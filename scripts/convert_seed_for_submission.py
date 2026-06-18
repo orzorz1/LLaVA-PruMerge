@@ -1,6 +1,6 @@
-import os
-import json
 import argparse
+import json
+import re
 
 
 def get_args():
@@ -11,64 +11,104 @@ def get_args():
     return parser.parse_args()
 
 
-def eval_single(result_file, eval_only_type=None):
+def normalize_prediction(text):
+    if text is None:
+        return ""
+    t = str(text).strip()
+    if t in {"A", "B", "C", "D"}:
+        return t
+    match = re.search(r"\b([ABCD])\b", t.upper())
+    return match.group(1) if match else t
+
+
+def index_results(result_file):
     results = {}
     for line in open(result_file):
         row = json.loads(line)
-        results[row['question_id']] = row
+        qid = row["question_id"]
+        results[qid] = row
+        results[str(qid)] = row
+        try:
+            results[int(qid)] = row
+        except (TypeError, ValueError):
+            pass
+    return results
 
+
+def lookup_result(results, question_id):
+    row = results.get(question_id)
+    if row is not None:
+        return row
+    row = results.get(str(question_id))
+    if row is not None:
+        return row
+    try:
+        return results.get(int(question_id))
+    except (TypeError, ValueError):
+        return None
+
+
+def eval_single(results, eval_only_type=None):
     type_counts = {}
     correct_counts = {}
-    for question_data in data['questions']:
-        if eval_only_type is not None and question_data['data_type'] != eval_only_type: continue
-        data_type = question_data['question_type_id']
-        type_counts[data_type] = type_counts.get(data_type, 0) + 1
-        try:
-            question_id = int(question_data['question_id'])
-        except:
-            question_id = question_data['question_id']
-        if question_id not in results:
-            correct_counts[data_type] = correct_counts.get(data_type, 0)
+    for question_data in data["questions"]:
+        if eval_only_type is not None and question_data["data_type"] != eval_only_type:
             continue
-        row = results[question_id]
-        if row['text'] == question_data['answer']:
+        data_type = question_data["question_type_id"]
+        type_counts[data_type] = type_counts.get(data_type, 0) + 1
+
+        row = lookup_result(results, question_data["question_id"])
+        if row is None:
+            continue
+
+        pred = normalize_prediction(row.get("text", ""))
+        if pred == question_data["answer"]:
             correct_counts[data_type] = correct_counts.get(data_type, 0) + 1
 
     total_count = 0
     total_correct = 0
     for data_type in sorted(type_counts.keys()):
-        accuracy = correct_counts[data_type] / type_counts[data_type] * 100
+        correct = correct_counts.get(data_type, 0)
+        accuracy = correct / type_counts[data_type] * 100
         if eval_only_type is None:
             print(f"{ques_type_id_to_name[data_type]}: {accuracy:.2f}%")
 
         total_count += type_counts[data_type]
-        total_correct += correct_counts[data_type]
+        total_correct += correct
 
-    total_accuracy = total_correct / total_count * 100
+    total_accuracy = total_correct / total_count * 100 if total_count else 0.0
     if eval_only_type is None:
-        print(f"Total accuracy: {total_accuracy:.2f}%")
+        print(f"Total accuracy: {total_accuracy:.2f}% ({total_correct}/{total_count})")
     else:
-        print(f"{eval_only_type} accuracy: {total_accuracy:.2f}%")
+        print(f"{eval_only_type} accuracy: {total_accuracy:.2f}% ({total_correct}/{total_count})")
 
-    return results
+    return total_correct, total_count
+
 
 if __name__ == "__main__":
     args = get_args()
     data = json.load(open(args.annotation_file))
-    ques_type_id_to_name = {id:n for n,id in data['question_type'].items()}
+    ques_type_id_to_name = {id: n for n, id in data["question_type"].items()}
 
-    results = eval_single(args.result_file)
-    eval_single(args.result_file, eval_only_type='image')
-    eval_single(args.result_file, eval_only_type='video')
+    results = index_results(args.result_file)
+    eval_single(results)
+    eval_single(results, eval_only_type="image")
+    eval_single(results, eval_only_type="video")
 
-    with open(args.result_upload_file, 'w') as fp:
-        for question in data['questions']:
-            qid = question['question_id']
-            if qid in results:
-                result = results[qid]
+    with open(args.result_upload_file, "w") as fp:
+        for question in data["questions"]:
+            qid = question["question_id"]
+            row = lookup_result(results, qid)
+            if row is None:
+                prediction = ""
             else:
-                result = results[int(qid)]
-            fp.write(json.dumps({
-                'question_id': qid,
-                'prediction': result['text']
-            }) + '\n')
+                prediction = normalize_prediction(row.get("text", ""))
+            fp.write(
+                json.dumps(
+                    {
+                        "question_id": qid,
+                        "prediction": prediction,
+                    }
+                )
+                + "\n"
+            )

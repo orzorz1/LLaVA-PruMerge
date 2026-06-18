@@ -79,4 +79,19 @@ python scripts/convert_vizwiz_for_submission.py \
   --result-file "${MERGED_JSONL}" \
   --result-upload-file "${UPLOAD_JSON}"
 
+VQA_GT_FILE="${VQA_GT_FILE:-./playground/data/eval/vizwiz/VQA_test.json}"
+METRIC_TXT="${METRIC_TXT:-${MERGED_JSONL%.jsonl}_metric.txt}"
+EVAL_REPORT="${EVAL_REPORT:-${MERGED_JSONL%.jsonl}_eval_report.json}"
+
+if [[ -f "${VQA_GT_FILE}" ]]; then
+  echo "[parallel] 本地评测：${VQA_GT_FILE}"
+  TQDM_DISABLE=1 python playground/data/eval/vizwiz/eval_vqa.py \
+    --gt-file "${VQA_GT_FILE}" \
+    --result-file "${UPLOAD_JSON}" \
+    --split test \
+    --save-report "${EVAL_REPORT}" | tee "${METRIC_TXT}"
+else
+  echo "[parallel] 未找到 ${VQA_GT_FILE}，跳过本地准确率（可将 VQA_test.json 放到 playground/data/eval/vizwiz/）" >&2
+fi
+
 echo "[parallel] 完成。上传：${UPLOAD_JSON}"
