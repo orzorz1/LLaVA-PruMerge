@@ -11,6 +11,15 @@
 #   bash scripts/eval_diff/run_core18_keep_tokens.sh
 #   KEEP_TOKENS="192,128,64" bash scripts/eval_diff/run_core18_keep_tokens.sh
 #   KEEP_TOKENS="128" MODEL_PATH=/path/to/model bash scripts/eval_diff/run_core18_keep_tokens.sh
+#   FASTV_ROPE_POSITIONS=relative KEEP_TOKENS=64 bash scripts/eval_diff/run_core18_keep_tokens.sh
+#
+# RoPE 剪枝后位置编码（对齐 SparseVLM v2.0 用 absolute）：
+#   FASTV_ROPE_POSITIONS=absolute|relative   默认 absolute
+#   FASTV_ROPE_TABLE_LEN=1000              absolute 模式下 RoPE 表长度下限
+#
+# MMBench 默认 dev EN（与 SparseVLM / LLaVA 一致）：
+#   MMBENCH_SPLIT=mmbench_dev_20230712
+# 推理结束后自动跑 scripts/eval_mmbench_local.py，指标写到 output/diff_mmbench_keep<N>_metric.txt
 #
 # 每个实验的 stdout/stderr 单独写到：
 #   <启动脚本时的当前目录>/output/diff_<task>_keep<tokens>.txt
@@ -26,22 +35,32 @@ export PYTHONPATH="${ROOT}${PYTHONPATH:+:${PYTHONPATH}}"
 
 NUM_GPUS="${NUM_GPUS:-4}"
 GPU_IDS="${GPU_IDS:-4,5,6,7}"
-KEEP_TOKENS="${KEEP_TOKENS:-192 64 128}"
+KEEP_TOKENS="${KEEP_TOKENS:-192}"
 KEEP_TOKENS="${KEEP_TOKENS//,/ }"
 
 MODEL_PATH="${MODEL_PATH:-liuhaotian/llava-v1.5-7b}"
 MODEL_BASE="${MODEL_BASE:-}"
+MMBENCH_SPLIT="${MMBENCH_SPLIT:-mmbench_dev_20230712}"
 
 FASTV_K="${FASTV_K:-2}"
 FASTV_SYS_LEN="${FASTV_SYS_LEN:-35}"
 FASTV_IMAGE_LEN="${FASTV_IMAGE_LEN:-576}"
-FASTV_DIFF_LAMBDA_TT="${FASTV_DIFF_LAMBDA_TT:-1.0}"
+FASTV_DIFF_LAMBDA_TT="${FASTV_DIFF_LAMBDA_TT:-0.2}"
 FASTV_DIFF_STAGE2_LAYER_OFFSET="${FASTV_DIFF_STAGE2_LAYER_OFFSET:-}"
-FASTV_DIFF_STAGE2_DIVERSITY_GAMMA="${FASTV_DIFF_STAGE2_DIVERSITY_GAMMA:-0.20}"
+FASTV_DIFF_STAGE2_DIVERSITY_GAMMA="${FASTV_DIFF_STAGE2_DIVERSITY_GAMMA:-2.0}"
+FASTV_ROPE_POSITIONS="${FASTV_ROPE_POSITIONS:-absolute}"
+FASTV_ROPE_TABLE_LEN="${FASTV_ROPE_TABLE_LEN:-1000}"
+
+case "${FASTV_ROPE_POSITIONS}" in
+  absolute|relative) ;;
+  *)
+    echo "[suite] FASTV_ROPE_POSITIONS must be absolute or relative, got: ${FASTV_ROPE_POSITIONS}" >&2
+    exit 1
+    ;;
+esac
 
 #TASKS=(mmbench mme pope gqa sqa textvqa vqav2 seed)
-#TASKS=(mmbench)
-TASKS=(sqa)
+TASKS=(mmbench)
 #TASKS=(sqa)
 FAIL=0
 
@@ -57,7 +76,7 @@ run_one() {
   local tag="diff_${task}_keep${keep}"
   local log_file="${OUTPUT_DIR}/${tag}.txt"
 
-  echo "[suite] running ${task} keep=${keep} -> ${log_file}"
+  echo "[suite] running ${task} keep=${keep} rope=${FASTV_ROPE_POSITIONS} -> ${log_file}"
 
   case "${task}" in
     mmbench)
@@ -69,6 +88,7 @@ run_one() {
           MODEL_PATH="${MODEL_PATH}" \
           MODEL_BASE="${MODEL_BASE}" \
           MODEL_SIZE="7b" \
+          SPLIT="${MMBENCH_SPLIT}" \
           FASTV_K="${FASTV_K}" \
           FASTV_R="${fastv_r}" \
           FASTV_SYS_LEN="${FASTV_SYS_LEN}" \
@@ -76,9 +96,12 @@ run_one() {
           FASTV_DIFF_LAMBDA_TT="${FASTV_DIFF_LAMBDA_TT}" \
           FASTV_DIFF_STAGE2_LAYER_OFFSET="${FASTV_DIFF_STAGE2_LAYER_OFFSET}" \
           FASTV_DIFF_STAGE2_DIVERSITY_GAMMA="${FASTV_DIFF_STAGE2_DIVERSITY_GAMMA}" \
+          FASTV_ROPE_POSITIONS="${FASTV_ROPE_POSITIONS}" \
+          FASTV_ROPE_TABLE_LEN="${FASTV_ROPE_TABLE_LEN}" \
           EXPERIMENT="${tag}" \
-          MERGED_JSONL="./playground/data/eval/mmbench/answers/mmbench_test_20230712/${tag}.jsonl" \
-          PART_DIR="./playground/data/eval/mmbench/answers/mmbench_test_20230712/_${tag}_parts" \
+          MERGED_JSONL="./playground/data/eval/mmbench/answers/${MMBENCH_SPLIT}/${tag}.jsonl" \
+          PART_DIR="./playground/data/eval/mmbench/answers/${MMBENCH_SPLIT}/_${tag}_parts" \
+          METRIC_TXT="${OUTPUT_DIR}/${tag}_metric.txt" \
           bash scripts/eval_diff/mmbench_parallel.sh
       ) >"${log_file}" 2>&1
       ;;
@@ -97,6 +120,8 @@ run_one() {
           FASTV_DIFF_LAMBDA_TT="${FASTV_DIFF_LAMBDA_TT}" \
           FASTV_DIFF_STAGE2_LAYER_OFFSET="${FASTV_DIFF_STAGE2_LAYER_OFFSET}" \
           FASTV_DIFF_STAGE2_DIVERSITY_GAMMA="${FASTV_DIFF_STAGE2_DIVERSITY_GAMMA}" \
+          FASTV_ROPE_POSITIONS="${FASTV_ROPE_POSITIONS}" \
+          FASTV_ROPE_TABLE_LEN="${FASTV_ROPE_TABLE_LEN}" \
           EXPERIMENT="${tag}" \
           MERGED_JSONL="./playground/data/eval/MME/answers/${tag}.jsonl" \
           PART_DIR="./playground/data/eval/MME/answers/_${tag}_parts" \
@@ -118,6 +143,8 @@ run_one() {
           FASTV_DIFF_LAMBDA_TT="${FASTV_DIFF_LAMBDA_TT}" \
           FASTV_DIFF_STAGE2_LAYER_OFFSET="${FASTV_DIFF_STAGE2_LAYER_OFFSET}" \
           FASTV_DIFF_STAGE2_DIVERSITY_GAMMA="${FASTV_DIFF_STAGE2_DIVERSITY_GAMMA}" \
+          FASTV_ROPE_POSITIONS="${FASTV_ROPE_POSITIONS}" \
+          FASTV_ROPE_TABLE_LEN="${FASTV_ROPE_TABLE_LEN}" \
           MERGED_JSONL="./playground/data/eval/pope/answers/${tag}.jsonl" \
           PART_DIR="./playground/data/eval/pope/answers/_${tag}_parts" \
           bash scripts/eval_diff/pope_parallel.sh
@@ -138,6 +165,8 @@ run_one() {
           FASTV_DIFF_LAMBDA_TT="${FASTV_DIFF_LAMBDA_TT}" \
           FASTV_DIFF_STAGE2_LAYER_OFFSET="${FASTV_DIFF_STAGE2_LAYER_OFFSET}" \
           FASTV_DIFF_STAGE2_DIVERSITY_GAMMA="${FASTV_DIFF_STAGE2_DIVERSITY_GAMMA}" \
+          FASTV_ROPE_POSITIONS="${FASTV_ROPE_POSITIONS}" \
+          FASTV_ROPE_TABLE_LEN="${FASTV_ROPE_TABLE_LEN}" \
           SPLIT="llava_gqa_testdev_balanced" \
           CKPT="${tag}" \
           MERGED_JSONL="./playground/data/eval/gqa/answers/llava_gqa_testdev_balanced/${tag}/merge.jsonl" \
@@ -160,6 +189,8 @@ run_one() {
           FASTV_DIFF_LAMBDA_TT="${FASTV_DIFF_LAMBDA_TT}" \
           FASTV_DIFF_STAGE2_LAYER_OFFSET="${FASTV_DIFF_STAGE2_LAYER_OFFSET}" \
           FASTV_DIFF_STAGE2_DIVERSITY_GAMMA="${FASTV_DIFF_STAGE2_DIVERSITY_GAMMA}" \
+          FASTV_ROPE_POSITIONS="${FASTV_ROPE_POSITIONS}" \
+          FASTV_ROPE_TABLE_LEN="${FASTV_ROPE_TABLE_LEN}" \
           ANS_NAME="${tag}" \
           MERGED_JSONL="./playground/data/eval/scienceqa/answers/${tag}.jsonl" \
           OUT_JSONL="./playground/data/eval/scienceqa/answers/${tag}_output.jsonl" \
@@ -182,6 +213,8 @@ run_one() {
           FASTV_DIFF_LAMBDA_TT="${FASTV_DIFF_LAMBDA_TT}" \
           FASTV_DIFF_STAGE2_LAYER_OFFSET="${FASTV_DIFF_STAGE2_LAYER_OFFSET}" \
           FASTV_DIFF_STAGE2_DIVERSITY_GAMMA="${FASTV_DIFF_STAGE2_DIVERSITY_GAMMA}" \
+          FASTV_ROPE_POSITIONS="${FASTV_ROPE_POSITIONS}" \
+          FASTV_ROPE_TABLE_LEN="${FASTV_ROPE_TABLE_LEN}" \
           MERGED_JSONL="./playground/data/eval/textvqa/answers/${tag}.jsonl" \
           PART_DIR="./playground/data/eval/textvqa/answers/_${tag}_parts" \
           bash scripts/eval_diff/textvqa_parallel.sh
@@ -202,6 +235,8 @@ run_one() {
           FASTV_DIFF_LAMBDA_TT="${FASTV_DIFF_LAMBDA_TT}" \
           FASTV_DIFF_STAGE2_LAYER_OFFSET="${FASTV_DIFF_STAGE2_LAYER_OFFSET}" \
           FASTV_DIFF_STAGE2_DIVERSITY_GAMMA="${FASTV_DIFF_STAGE2_DIVERSITY_GAMMA}" \
+          FASTV_ROPE_POSITIONS="${FASTV_ROPE_POSITIONS}" \
+          FASTV_ROPE_TABLE_LEN="${FASTV_ROPE_TABLE_LEN}" \
           CKPT="${tag}" \
           MERGED_JSONL="./playground/data/eval/vqav2/answers/llava_vqav2_mscoco_test-dev2015/${tag}/merge.jsonl" \
           PART_DIR="./playground/data/eval/vqav2/answers/llava_vqav2_mscoco_test-dev2015/${tag}/_parts" \
@@ -224,6 +259,8 @@ run_one() {
           FASTV_DIFF_LAMBDA_TT="${FASTV_DIFF_LAMBDA_TT}" \
           FASTV_DIFF_STAGE2_LAYER_OFFSET="${FASTV_DIFF_STAGE2_LAYER_OFFSET}" \
           FASTV_DIFF_STAGE2_DIVERSITY_GAMMA="${FASTV_DIFF_STAGE2_DIVERSITY_GAMMA}" \
+          FASTV_ROPE_POSITIONS="${FASTV_ROPE_POSITIONS}" \
+          FASTV_ROPE_TABLE_LEN="${FASTV_ROPE_TABLE_LEN}" \
           CKPT="${tag}" \
           MERGED_JSONL="./playground/data/eval/seed_bench/answers/${tag}/merge.jsonl" \
           UPLOAD_JSONL="./playground/data/eval/seed_bench/answers_upload/${tag}.jsonl" \
