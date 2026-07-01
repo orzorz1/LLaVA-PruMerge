@@ -142,6 +142,34 @@ CUDA_VISIBLE_DEVICES=0 bash scripts/v1_5/eval/mmvet.sh
 ```
 3. Evaluate the predictions in `./playground/data/eval/mmvet/results` using the official jupyter notebook.
 
+### MMMU
+
+MMMU is hosted on Hugging Face as [`MMMU/MMMU`](https://huggingface.co/datasets/MMMU/MMMU). It is organized as 30 subject subsets with `dev`, `validation`, and `test` splits. The official MMMU repo now provides local evaluation for both validation and test because the test answers have been released.
+
+1. Install the dataset loader.
+```Shell
+pip install -e ".[eval]"
+# or: pip install datasets
+```
+2. Download/cache MMMU locally. No image extraction or format conversion is required; the Hugging Face dataset stores images in the parquet records and `datasets` returns them as PIL images.
+```Shell
+python scripts/download_mmmu.py \
+  --cache-dir ./playground/data/eval/mmmu/hf_cache \
+  --splits validation,test \
+  --write-answer-dicts
+```
+3. Run FastV + diff/PruMerge evaluation.
+```Shell
+NUM_GPUS=4 bash scripts/eval_diff/mmmu_parallel.sh
+```
+4. Useful overrides.
+```Shell
+SPLIT=test NUM_GPUS=8 bash scripts/eval_diff/mmmu_parallel.sh
+SUBJECTS=math,cs,acc NUM_GPUS=2 bash scripts/eval_diff/mmmu_parallel.sh
+```
+
+Outputs are written under `./playground/data/eval/mmmu/answers/<split>/<experiment>/`: `predictions.json` is the MMMU eval-only prediction file, `raw_responses.jsonl` contains raw model responses, and `metric.txt` / `metric.json` contain local accuracy.
+
 ## More Benchmarks
 
 Below are awesome benchmarks for multimodal understanding from the research community, that are not initially included in the LLaVA-1.5 release.
