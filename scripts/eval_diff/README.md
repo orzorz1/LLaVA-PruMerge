@@ -53,8 +53,51 @@ NUM_GPUS=4 bash scripts/eval_diff/textvqa_parallel.sh
 | `seed_parallel.sh` | 合并 → `convert_seed_for_submission.py`；**`CKPT`** 用于子目录与上传文件名 |
 | `mmvet_parallel.sh` | 合并 → `convert_mmvet_for_eval.py`；默认 **`MAX_NEW_TOKENS=1024`** |
 | `llavabench_parallel.sh` | 合并 → `eval_gpt_review_bench.py` → `summarize_gpt_review.py`；**`ANSWER_NAME`** 控制输出路径 |
+| `mmmu_parallel.sh` | 直接从 Hugging Face `MMMU/MMMU` 加载 30 个 subject → 合并 prediction JSON → `llava.eval.eval_mmmu` 本地评测；可选 **`SPLIT`**、**`SUBJECTS`**、**`CACHE_DIR`** |
 
 **MMBench / MMBench-CN / ScienceQA / Q-Bench**：已提供 **`model_vqa_mmbench_diff`**、**`model_vqa_science_diff`**、**`model_vqa_qbench_diff`** 与并行 shell：`mmbench_parallel.sh`、`mmbench_cn_parallel.sh`、`sqa_parallel.sh`、`qbench_parallel.sh`、`qbench_zh_parallel.sh`。
+
+## MMMU
+
+先安装 Hugging Face datasets：
+
+```bash
+pip install -e ".[eval]"
+# 或：pip install datasets
+```
+
+下载/缓存 validation 和 test，并可选写出本地 answer metadata：
+
+```bash
+python scripts/download_mmmu.py \
+  --cache-dir ./playground/data/eval/mmmu/hf_cache \
+  --splits validation,test \
+  --write-answer-dicts
+```
+
+多卡评测 validation：
+
+```bash
+NUM_GPUS=4 bash scripts/eval_diff/mmmu_parallel.sh
+```
+
+常用环境变量：
+
+| 变量 | 默认 | 说明 |
+|------|------|------|
+| `SPLIT` | `validation` | `dev` / `validation` / `test`；MMMU 官方已公开 test 答案，可本地评测 |
+| `SUBJECTS` | `ALL` | 逗号分隔 subject 全名或短名，例如 `math,cs,acc` |
+| `CACHE_DIR` | `./playground/data/eval/mmmu/hf_cache` | Hugging Face 数据缓存目录 |
+| `MULTI_IMAGE_MODE` | `grid` | 多图样本处理方式：`grid` 合成单张带标签图、`first` 只用第一张、`skip` 文本-only |
+| `OUT_DIR` | `./playground/data/eval/mmmu/answers/${SPLIT}/${EXPERIMENT}` | 输出目录 |
+
+输出文件：
+
+| 文件 | 说明 |
+|------|------|
+| `predictions.json` | MMMU 官方 eval-only 兼容格式：`{"validation_Accounting_1": "D", ...}` |
+| `raw_responses.jsonl` | 原始模型回复、解析后答案、剪枝参数等调试信息 |
+| `metric.txt` / `metric.json` | 本地 subject/domain/overall accuracy |
 
 ## CLI 额外参数（`model_vqa_loader_diff`）
 
