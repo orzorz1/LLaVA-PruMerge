@@ -9,6 +9,7 @@ Use ``model.generate(..., use_cache=False)`` — KV cache is incompatible with i
 """
 
 from typing import List, Optional, Tuple, Union
+import types
 
 import torch
 
@@ -445,6 +446,7 @@ def configure_llama_fastv_diff(
     fastv_diff_lambda_tt: float = 1.0,
     fastv_diff_stage2_layer_offset: int = 2,
     fastv_diff_stage2_diversity_gamma: float = 0.20,
+    fastv_prune_schedule=None,
 ) -> None:
     """Attach FastV + diff hyper-parameters to the inner LLaMA (``LlamaModelFastVDiff`` instance)."""
     if fastv_k <= 0:
@@ -457,7 +459,7 @@ def configure_llama_fastv_diff(
     llama_inner.fast_v_sys_length = sys_len
     llama_inner.fast_v_image_token_length = image_len
     keep_tokens = max(1, int(round(image_len * (1.0 - fastv_r))))
-    schedule = resolve_fastv_prune_schedule(keep_tokens)
+    schedule = fastv_prune_schedule if fastv_prune_schedule is not None else resolve_fastv_prune_schedule(keep_tokens)
     if schedule is not None:
         llama_inner.fastv_prune_schedule = schedule
         llama_inner.fast_v_attention_rank = int(schedule[-1][1])
@@ -470,3 +472,21 @@ def configure_llama_fastv_diff(
     llama_inner.fastv_diff_stage2_layer_offset = int(fastv_diff_stage2_layer_offset)
     llama_inner.fastv_diff_stage2_diversity_gamma = float(fastv_diff_stage2_diversity_gamma)
     patch_llama_rotary_emb_for_fastv(llama_inner, rope_table_len=rope_table_len)
+
+
+def patch_llama_like_model_fastv_diff(llama_inner, **configure_kwargs) -> None:
+    """Patch an already-created Llama-compatible decoder instance.
+
+    This is used by external backbones whose official loader builds the model
+    class for us.  The instance must expose the Hugging Face LlamaModel surface
+    used by ``LlamaModelFastVDiff.forward``.
+    """
+    required = ("layers", "embed_tokens", "norm", "_prepare_decoder_attention_mask")
+    missing = [name for name in required if not hasattr(llama_inner, name)]
+    if missing:
+        raise TypeError(
+            "FastV+diff can only patch Llama-like decoder modules; "
+            f"missing attributes: {', '.join(missing)}"
+        )
+    llama_inner.forward = types.MethodType(LlamaModelFastVDiff.forward, llama_inner)
+    configure_llama_fastv_diff(llama_inner, **configure_kwargs)
