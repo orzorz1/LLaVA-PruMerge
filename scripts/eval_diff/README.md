@@ -88,8 +88,15 @@ NUM_GPUS=4 bash scripts/eval_diff/mmmu_parallel.sh
 | `SPLIT` | `validation` | `dev` / `validation` / `test`；MMMU 官方已公开 test 答案，可本地评测 |
 | `SUBJECTS` | `ALL` | 逗号分隔 subject 全名或短名，例如 `math,cs,acc` |
 | `CACHE_DIR` | `./playground/data/eval/mmmu/hf_cache` | Hugging Face 数据缓存目录 |
+| `FASTV_R` | `0.8958333333333334` | 默认最终保留 `round(576 * (1 - FASTV_R)) = 60`，命中 `_FASTV_PRUNE_SCHEDULES[60]` |
 | `MULTI_IMAGE_MODE` | `grid` | 多图样本处理方式：`grid` 合成单张带标签图、`first` 只用第一张、`skip` 文本-only |
 | `OUT_DIR` | `./playground/data/eval/mmmu/answers/${SPLIT}/${EXPERIMENT}` | 输出目录 |
+
+MMMU 默认剪枝 schedule：
+
+```text
+576 visual tokens -> layer 2 keep 253 -> layer 8 keep 108 -> layer 19 keep 60
+```
 
 输出文件：
 
