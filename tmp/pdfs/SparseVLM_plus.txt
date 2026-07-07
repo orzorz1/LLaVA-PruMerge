@@ -1,0 +1,1630 @@
+    SparseVLM+: Visual Token Sparsification with
+       Improved Text-Visual Attention Pattern
+                       Yuan Zhang, Junpeng Ma, Qizhe Zhang, Chun-Kai Fan, Wenzhao Zheng,
+                                     Kuan Cheng, Jiwen Lu, Shanghang Zhang
+
+     Abstract—In vision-language models (VLMs), visual tokens usually bear a significant amount of computational overhead despite
+     sparsity of information in them when compared to text tokens. To address this, most existing methods learn a network to prune
+     redundant visual tokens using certain training data. Differently, we propose a text-guided training-free token optimization mechanism
+     dubbed SparseVLM without fine-tuning costs. Given that visual tokens complement text tokens in VLM’s linguistic reasoning, we select
+     relevant text tokens to rate the significance of visual tokens using self-attention matrices and, then, prune visual tokens using the
+     proposed strategy to maximize sparsity while retaining information. In particular, we introduce a rank-based strategy to adaptively
+     determine the sparsification ratio for each layer, alongside a token recycling method that compresses pruned tokens into more compact
+     representations. However, the Attention Gravity and Attention Sink phenomena undermine the sparsification reference of SparseVLM:
+     text–visual alignment. To address this, we introduce improved text–visual attention patterns to enhance the fidelity of query-aware
+     vision token selection. First, we correct the Attention Gravity effect, where positional encodings induce disproportionately high attention
+     to vision tokens positioned near textual tokens. We further mitigate the Attention Sink by selecting priority attention heads that
+     suppress the excessive attention absorbed by semantically irrelevant vision tokens. The two parts refine the text–visual alignment from
+     both the token and head perspectives. Finally, for video understanding tasks, we propose Temporal-Balanced Sparsification,
+     complementing spatial relevance with temporal diversity to reduce cross-frame redundancy. Extensive experiments on 23 widely used
+     image and video understanding tasks across 7 vision-language models demonstrate the effectiveness of our SparseVLM+ framework.
+     For example, equipping LLaVA with SparseVLM+ yields a 57.1% reduction in FLOPs and a 38.4% decrease in CUDA latency, while
+     preserving 99.6% of its original accuracy on average. Our code is available at https://github.com/Gumpest/SparseVLMs.
+
+     Index Terms—Vision-language models, token sparsification, attention gravity, attention sink, temporal-balanced sparsification.
+
+                                                                             ✦
+
+
+1    I NTRODUCTION                                                               than in natural languages [17], resulting in inefficiency when
+                                                                                 naı̈vely processing both modalities. To address this, existing
+B    ENEFITING    from advancements in large language
+     models (LLMs) [2], [3], [4], [5], [6], the realm of
+vision-language models (VLMs) has undergone significant
+                                                                                 methods extract more compact image representations by
+                                                                                 modifying the image encoder or projector [18], [19], [20],
+progress. To combine visual signals with textual semantics,                      [21]. While some recent works further sparsify visual tokens
+the mainstream practice in VLMs [7], [8], [9], [10], [11]                        during the decoding [1], [22], [23], they still ignore the
+employs sequential visual representation, where images are                       guidance from the language tokens, which contradicts the
+extracted into visual tokens and sent into an LLM decoder.                       multimodality paradigm. We argue that visual tokens should
+With modal alignment and instruction fine-tuning [12], [13],                     be sparsified adaptively based on the question prompt, as the
+[14], recent VLMs successfully adapt LLMs to the vision                          model might focus on different parts (e.g., foreground or
+domain and inherit their perception and reasoning abilities.                     background) when dealing with various questions as shown
+    Despite the promising performance, further incorpora-                        in Figure 1. Furthermore, current approaches generally train
+tion of visual tokens inevitably introduces a huge memory                        a network to prune redundant visual tokens and require
+and computational overhead when compared to LLMs,                                additional training data [19], [1], [24].
+particularly for high-resolution images [10] and long videos                         In this paper, we introduce a text-guided training-free
+[15]. For instance, a 672 × 672 image in LLaVA [16] yields                       framework dubbed SparseVLM for efficient vision lan-
+2304 visual tokens that span over half of the context length.                    guage model inference. We reuse the self-attention matrix of
+However, the information in images is typically more sparse                      visual-text tokens directly from the decoder layers without
+                                                                                 extra training parameters for sparsification. We ascertain
+•   Yuan Zhang, Junpeng Ma, Qizhe Zhang, Chun-Kai Fan, Kuan Cheng,               that not all prompt tokens should be considered as some could
+    and Shanghang Zhang are with State Key Laboratory of Multimedia              be less relevant, which leads to inaccurate correlation re-
+    Information Processing, School of Computer Science, Peking University,
+    Beijing, China. Shanghang Zhang is the corresponding author. E-mail:
+                                                                                 sults and downgrades the performance of sparse infer-
+    zhangyuan@stu.pku.edu.cn, jpma24@m.fudan.edu.cn, theia@pku.edu.cn,           ence. Specifically, our SparseVLM first identifies text tokens
+    chunkaifan@stu.pku.edu.cn, ckkcdh@pku.edu.cn, shanghang@pku.edu.cn.          strongly correlated with visual signals via cross-attention.
+                                                                                 Then, we measure the contribution of visual tokens to
+•   Wenzhao Zheng and Jiwen Lu are with Department of Automation, Ts-
+    inghua University, Beijing, China. E-mail: wenzhao.zheng@outlook.com,        the selected visual-relevant text tokens (i.e., “raters”) and
+    lujiwen@tsinghua.edu.cn.                                                     adaptively prune the insignificant visual tokens. Instead of
+                                                                                 directly discarding the pruned tokens, we further recycle
+•   Yuan Zhang and Junpeng Ma are equal contributors.
+                                                                                 and cluster them to reconstruct more compact tokens to
+
+                                                                             1
+                                                  Q-1: What is written on              Q-2: How many buses       Q-3: What color is this
+                                                  this blue sign?                      are there in the image?   roof?
+
+
+
+
+                                                                    (b) Ours. Text‐guided Visual Sparsification
+
+
+
+             (a) Input Image
+
+
+
+                                                           (c) Existing Methods. Text‐agnostic Visual Sparsification
+
+Fig. 1. Comparison of visual token sparsification methods. Unlike previous methods with text-agnostic visual sparsification (c) e.g., VocoLLaMA
+[1], our SparseVLM (b) is guided by question prompts to select relevant visual patches from the image (a).
+
+
+minimize the loss of information. Due to the information                    SparseVLM+ to LLaVA-OneVision [26], compressing 75%
+density varying for different image inputs, we employ the                   of the tokens along the temporal dimension while incurring
+rank of the attention matrix to indicate the redundancy level               only a 0.9% performance drop.
+and set an adaptive sparsification ratio accordingly.                           This paper is an extended version of our conference
+    A preliminary version of this work was presented earlier.               paper [27]. We make the following new contributions:
+This journal version extends the original conference paper
+                                                                                  1)     We provide a comprehensive analysis of existing
+with improved text-visual attention patterns and temporal
+                                                                                         issues in text–visual attention patterns and propose
+enhancement. Initially, we provide a comprehensive anal-
+                                                                                         Attention Gravity correction and priority attention
+ysis of the Attention Gravity and Attention Sink phenom-
+                                                                                         heads selection. They refine the text–visual align-
+ena, which significantly impact the accurate determination
+                                                                                         ment from both the token and attention-head per-
+of vision token priority. Therefore, we propose Attention
+                                                                                         spectives for more accurate sparsification.
+Gravity Correction, which restores the true attention distri-
+                                                                                  2)     We propose a temporal-balanced enhancement
+bution by explicitly isolating and removing the positional
+                                                                                         strategy, which balances spatial relevance with tem-
+bias introduced by Attention Gravity. Additionally, Priority
+                                                                                         poral diversity to preserve the integrity of video-
+Attention Heads are defined and selected to prevent At-
+                                                                                         level understanding after sparsification.
+tention Sink, where semantically irrelevant vision tokens
+                                                                                  3)     When applied to various advanced vision-language
+absorb excessive attention. These two modules together
+                                                                                         models, SparseVLM+ consistently outperforms
+refine text–visual attention alignment from both the token
+                                                                                         state-of-the-art pruning methods across diverse im-
+and attention-head perspectives. Finally, we introduce a
+                                                                                         age and video understanding benchmarks, under
+temporal-balanced strategy to reduce cross-frame redun-
+                                                                                         comparable latency and computational cost.
+dancy for video inputs. Combining text-visual attention
+patterns and temporal refinement, our final method, named
+SparseVLM+, which is a more fine-grained attention-based                    2     R ELATED W ORK
+token pruning framework, achieves further improvement.
+    The proposed method is simple yet practical. It can                     2.1        Vision-Language Models
+act as a plug-and-play module to improve the efficiency                     Recent works on vision-language models [13], [9], [10] im-
+of VLMs without additional fine-tuning. In this journal                     prove multimodal comprehension and generation by pro-
+version, we conduct extensive and detailed experiments                      cessing longer visual token sequences. Moreover, the usage
+to validate SparseVLM+, covering 15 image-understanding                     of higher-resolution images inevitably entails an exponen-
+benchmarks, 8 video-understanding benchmarks, and com-                      tial growth in the length of visual sequences. For example,
+parisons with 7 state-of-the-art pruning methods across                     LLaVA typically encodes 336 × 336 images into 576 tokens
+7 vision-language model architectures. On image tasks,                      [16] with up to 672×672 maximum resolution using 2880 to-
+Qwen2.5-VL 7B [25], when armed with SparseVLM+,                             ken sequences [13]. Similarly, mini-Gemini-HD [10] converts
+achieves a 3.4× compression rate with only a 0.7% drop in                   1536 × 1536 high resolution and 672 × 672 low resolution
+accuracy. Similarly, LLaVA-1.5 7B [16] can decrease 38.4%                   images into 2880 visual tokens. Moreover, comprehending
+CUDA latency while maintaining 99.6% of its original                        videos or multiple images leads to increased token alloca-
+performance via SparseVLM+. Notably, on LLaVA-1.5 13B,                      tions for visual signals. For instance, the VideoLLaVA [15]
+SparseVLM+ can prune up to half of the vision tokens with                   and VideoPoet [28] use thousands of tokens to encode multi-
+nearly no loss in accuracy. On video tasks, we further apply                ple image frames. However, a large number of visual tokens
+
+                                                                       2
+                                                                                          Vision Token         ID
+      Q:                                       Sparse
+                                               Attention                              1     2   3    4     5   X
+                                   .                                    Text  X       3     4   2    8     9   X                            N
+                                                                                                                            Deleted
+           Tokenize                                                     Query 2       5     3   7    0     6   3             Pools          3
+                            Text Tokens
+                                               Attention                                                                                    5
+                                                                   P              X   5     2   3    4     1   X
+             1 2 3 4 5                          Matrix                                                                Recycle     N
+                                                                                  4   4     1   8    2     2   5
+     Select Raters            Image
+                                                                                  5   3     5   6    4     7
+             X 2 X 4 5                          Rank(P) = [2]
+                                                                                                    Mean           Select
+                                                N = D[5] – Rank(P)[2] = [3]
+                            Relation Level                                            4     3   6    2     5
+                                                          Redundancy Level                                                        Results
+ 0                      1
+
+              (a) Before LLM                                                          (b) During LLM
+
+Fig. 2. The architecture of SparseVLM. In stage (a), text raters are pre-selected before entering the sparsification LLM. In stage (b), adaptive
+sparsification is performed on LLM layers, involving computing redundancy and the recycling of reconstructed tokens.
+
+
+results in a computational bottleneck. Further research on                 3.1   Preliminary: Attention in VLM Decoders
+sparsification is urged to further unleash VLM capabilities.               VLM decoders typically rely on the causal self-attention from
+                                                                           the original transformer architecture for token interactions
+2.2    Visual Token Compression                                            [43]. Without loss of generality, we describe the single-head
+Compression of visual tokens is urgent because, on the                     attention below. Formally, the self-attention matrix with
+one hand, their quantity is usually tens to hundreds of                    logits A ∈ RL×L , where L denotes the length of a sequence
+times that of language tokens. On the other hand, visual                   with all kinds of tokens e.g., text and visual, is computed by
+signals are inherently more sparse in information when                                                                 
+                                                                                                                         QK T
+                                                                                                                                
+compared to texts that have been produced by humans                                A = Attention(Q, K) = Softmax √                ,    (1)
+                                                                                                                              D
+[17]. Past efforts [23], [29], [30], [31], [22], [32], [27], [33],
+[34], [35], [36], [37], [38], [39], [40], [35], [41] to address            where the scalar D represents the matrix dimension, and the
+the above problem can be categorized into three directions.                Q ∈ RL×D and K ∈ RL×D are the query and key matrices,
+The first one centers on the text-visual attentions within the             respectively. The keys and queries in a self-attention layer
+language model to assess the importance of visual tokens                   are computed in parallel by using multi-layer perceptrons to
+[22], [32], [27], [33]. However, as pointed out by [30] and                transform the input hidden states H into a common space,
+[42], such methods suffer from attention shift (i.e., “attention           where aligned interactions between modalities occur.
+gravity”), which compromises pruning accuracy. Methods                         Often, the matrix A cannot be directly accessed due
+that belong to the second direction avoid these issues by                  to FlashAttention-type [44] optimizations. Therefore, we
+pruning before the language model [23], [29], [30], [31].                  develop an approach to extract A while maintaining com-
+Nonetheless, these methods rely on specific visual encoder                 patibility with the FlashAttention when applying our spar-
+architectures and thus cannot be applied across different                  sification. Please refer to Appendix B.
+VLMs. The third ones directly prune tokens based on feature
+similarity among visual tokens [34], [35], [36]. However,                  3.2   Sparsification Guidance from Text to Vision
+like the second direction, they still lack guidance from user
+                                                                           Estimation of Visual Token Significance. For a multimodal
+instructions during pruning, leading to suboptimal perfor-
+                                                                           model, we aim to estimate an impact of deleting a single
+mance. In this paper, SparseVLM+ continues to adopt an
+                                                                           token from one modality to other modalities. In the VLM
+attention-based strategy to avoid the limitations of the latter
+                                                                           case, we need to quantify how relevant a visual token is to
+two directions, while simultaneously addressing issues such
+                                                                           text tokens in order to determine whether it can be pruned.
+as attention gravity and attention sink, thereby making the
+                                                                           Therefore, we naturally reuse the self-attention logits from
+attention-based pruning method great again.
+                                                                           VLM’s transformer layers as a reference since they already
+                                                                           contain language-to-vision query results.
+3     S PARSE VLM                                                              In particular, we take the interaction between the query-
+In this section, we present our SparseVLM for efficient VLM                dimensional part of the language modality and the key-
+inference. We first review the attention mechanism in VLMs                 dimensional part of the vision modality as the basis for
+and then introduce the detailed strategies for our visual                  sparsification priority matrix P ∈ RLt ×Lv , where Lt and
+sparsification including visual significance estimation, rele-             Lv are the lengths of text and visual tokens, defined by
+vant text token selection, and sparsification level adaptation.                             P = Ai,j , and (i, j) ∈ {L, I},                     (2)
+We further propose token recycling to reduce information
+loss and provide a theoretical analysis of computation sav-                where L and I denote the language instruction and image
+ings. The pipeline is shown in Figure 2.                                   token sets, respectively.
+
+                                                                       3
+                    Question Prompt (from MME)                                                Question Prompt (from VQAv2)
+
+ 1                              picture
+                                  Landmarks                Mateo              2                                           same pattern?
+
+
+                                                                     .
+
+                    Question Prompt (from Vizwiz)                                             Question Prompt (from Textvqa)
+
+
+ 3                          Tylenol Advil          ibuprofen                  4                                          fridge
+
+
+
+                                                                                            The level of text related to the image.
+
+Fig. 3. Sample prompts from four representative multimodal benchmarks. The darker the word, the greater its relationship to the image and
+the more valuable it is for reference. We see that some words are irrelevant to the vision domain (e.g., prepositions and pronouns) and should not
+be considered for visual sparsification. It is best viewed in color.
+
+
+    Next, we obtain a vector p̃ that estimates the significance               (6) costs Lt × Lv × 2D FLOPs that is only computed once
+of all visual tokens w.r.t. the text dimension as                             before the decoder layer processing.
+                                              1 XL t                              Sparsification Level Adaptation. Having obtained the
+             p̃ = [p̃1 , p̃2 , . . . p̃Lv ] =        Pi ,    (3)
+                                              Lt i=1                          token significance, we further propose a rank-based strategy
+                                                                              to adaptively determine the level of vision sparsification at
+where we use p̃ as an indicator for sparsification and a larger
+                                                                              each decoder layer. Considering that a full-rank matrix im-
+value in p̃ means higher significance of the corresponding
+                                                                              plies that all its rows or columns are linearly independent,
+visual token. Calculation of (3) costs Lt × Lv FLOPs only
+                                                                              we use the rank of P to demonstrate the redundancy of
+while the access to already computed A is considered as
+                                                                              the visual tokens. We argue that the difference between the
+free, which is highlights low complexity of the SparseVLM.
+    Relevant Text Token Selection. It is not appropriate to                   dimension and rank of P reflects its redundancy and utilize
+use all text tokens as a reference for visual sparsification.                 a scaling factor λ to determine the number of deletions as
+Figure 3 shows four representative cases where we com-
+pute the correlation between the prompt and the image.                                         N = λ × (Lv − rank(P )).                       (7)
+Case 3 highlights Tylenol, Advil, ibuprofen, while
+sticker, fridge in case 4 are significant, where a large                      We then remove N visual tokens with the smallest values
+proportion of question tokens in light red include little                     in P . Notably, if the result of N in a decoder layer is 0,
+visual relevance. Therefore, it is unreasonable to make in-                   we skip the layer without sparsification. This stage requires
+significant text tokens to rate visual tokens, and we need to                 Lt × Lv × min(Lt , Lv ) FLOPs for rank computation.
+select relevant text tokens (i.e., “raters”) for guidance.
+    Specifically, for an input image xv , the vision embedding
+tokens Hv can be computed as                                                  3.3   Visual Token Recycling
+                           Hv = W Zv ,                              (4)
+                                                                              We progressively sparsify visual tokens in each layer in the
+where Zv is the visual feature provided by visual encoder                     decoder, which results in more discarded tokens at later
+Zv = g(xv ), and W is the projection matrix to convert                        stages. Despite being less significant, the pruned visual
+Zv into vision embedding tokens Hv . For the language                         tokens with relatively large values in P still contain certain
+instruction xq , it is transformed into text embedding tokens                 information. To efficiently preserve more visual details with
+Hq through the tokenizer. The above tokens both have the                      fewer tokens, we propose a token recycling strategy to
+same dimensionality as the word embedding space. Then,                        aggregate and reconstruct tokens to be pruned.
+we start to recognize which characters in the prompt are                          Token Aggregation. We first recycle the pruned visual
+visually relevant and assign them the role of raters, which                   tokens h̄v with the top-τ (%) highest values in P from
+can be formulated as                                                          the deleted pool. Then, we group h̄v tokens with k -nearest
+             s = { i | ri ≥ m}, i ∈ {1, 2, . . . , Lt },            (5)       neighbor density peak aggregation algorithm [45] for adap-
+                                                                              tive token aggregation.
+                       Lv 
+                   1 X                                                         In particular, we first compute the local density ρi of the
+              r=            Softmax Hv Hq T      ,                  (6)
+                   Lv j=1                      j                              ith token of total τ × N recycled tokens according to its
+                                                                              k -nearest neighbors K(h̄iv ) as
+where m = mean(r) and only candidates that exceed the m
+threshold become raters. The strategy s contains the indices
+                                                                                                                                     
+                                                                                                  1 Xi,j                          2
+of selected raters from the candidate list of Lt tokens. The                           ρi = exp −                   h̄iv − h̄jv           .   (8)
+                                                                                                  k  h̄jv ∈K(h̄iv )               2
+
+                                                                          4
+                       Text-to-Vision Original Attention                                                                     Original Quartile Proportion                                    Text-to-Vision Corrected Attention                                                        Corrected Quartile Proportion
+                                  Selected Frequency                                                            100                              Quartile-1                                                  Selected Frequency                                                            100                          Quartile-1
+                       1.0                                   0.0025                                                                                                                               1.0
+
+
+
+
+                                                                  Attention Score (average)
+
+
+
+
+                                                                                                                                                                                                                                              Attention Score (average)
+                                                                                                                                                                                                                                     0.0020
+
+
+
+
+                                                                                                Quartile Proportion (%)
+
+
+
+
+                                                                                                                                                                                                                                                                           Quartile Proportion (%)
+                                  Attention Score                                                                                                Quartile-2                                                  Attention Score                                                                                            Quartile-2
+Selected Frequency
+
+
+
+
+                                                                                                                                                                            Selected Frequency
+                                                                                                                                                 Quartile-3                                                                                                                                                             Quartile-3
+                       0.8                                   0.0020                                                       75                     Quartile-4                                       0.8                                                                                                75                 Quartile-4
+                                                                                                                                                                                                                                     0.0015
+                       0.6                                   0.0015                                                                                              After
+                                                                                                                                                                                                  0.6
+                                                                                                                          50                                                                                                                                                                         50
+                                                                                                                                                               Correction
+                                                                                                                                                                                                                                     0.0010
+                       0.4                                                                                                                                                                        0.4
+                                                             0.0010
+                                                                                                                          25                                                                                                                                                                         25
+                       0.2                                                                                                                                                                        0.2                                0.0005
+                                                             0.0005
+                                                                                                                            0                                                                                                                                                                         0
+                       0.0                                                                                                                                                                        0.0
+                             0       200    400                                                                               0           20                                                            0       200    400                                                                              0           20
+                                 Vision Token Index                                                                          Language Model Layer Index                                                     Vision Token Index                                                                       Language Model Layer Index
+                                                                                                                                               （a）Visualization in LLaVA Model.
+                       Text-to-Vision Original Attention                                                              Original Quartile Proportion                                                Text-to-Vision Corrected Attention                                                Corrected Quartile Proportion
+                                  Selected Frequency                                                               100                   Quartile-1                                                          Selected Frequency                                                      100                  Quartile-1
+                       1.0                                    0.006                                                                                                                               1.0                                 0.005
+                                                                    Attention Score (average)
+
+
+
+
+                                                                                                                                                                                                                                               Attention Score (average)
+                                                                                                  Quartile Proportion (%)
+
+
+
+
+                                                                                                                                                                                                                                                                            Quartile Proportion (%)
+                                  Attention Score                                                                                                 Quartile-2                                                 Attention Score                                                                                             Quartile-2
+  Selected Frequency
+
+
+
+
+                                                                                                                                                                             Selected Frequency
+                                                                                                                                                  Quartile-3                                                                                                                                                             Quartile-3
+                       0.8                                                                                                  75                    Quartile-4                                      0.8                                 0.004                                                           75                 Quartile-4
+
+                                                              0.004
+                       0.6                                                                                                                                       After
+                                                                                                                                                                                                  0.6                                 0.003
+                                                                                                                            50                                                                                                                                                                        50
+                                                                                                                                                               Correction
+                       0.4                                                                                                                                                                        0.4                                 0.002
+                                                              0.002                                                         25                                                                                                                                                                        25
+                       0.2                                                                                                                                                                        0.2                                 0.001
+                                                                                                                            0                                                                                                                                                                         0
+                       0.0                                    0.000                                                                                                                               0.0                                 0.000
+                             0        500      1000                                                                               0      10      20                                                     0        500      1000                                                                           0      10      20
+                                 Vision Token Index                                                                              Language Model Layer Index                                                 Vision Token Index                                                                        Language Model Layer Index
+                                                                                                                                               （b）Visualization in InternVL Model.
+
+  Fig. 4. Visualization of the Attention Gravity phenomenon and its correction in LLaVA-1.5 (top) and InternVL3 (bottom). From left to
+  right: original text-vision attention distribution, original attention quartile proportion, corrected attention distribution, and corrected attention quartile
+  proportion. The results show a strong positional bias favoring nearby vision tokens, which is alleviated after correction.
+
+
+  Then, we compute the minimum distance between the re-                                                                                                                 in Appendix B. Thus, we estimate the FLOPs savings as the
+  cycled token h̄iv and any other token with higher density                                                                                                             reduction part minus the additional overhead:
+  (denoted as the distance indicator δi ) that is defined by                                                                                                               P
+                                                                                                                                                                               6(Ni −Ci )D 2 +2(Ni −Ci )2 D −
+             
+                min      h̄iv − h̄jv 2 , if ∃j s.t. ρj > ρi ,                                                                                                              | i            {z              }
+        δi =                                                  (9)                                                                                                                    reduction part
+                max      h̄iv − h̄jv 2 , otherwise .                                                                                                                                  P i i                          2
+                                                                                                                                                                           2Lt Lv D− i Lt Lv (1+min(Lit ,Liv ))−(6Lir +2Lir )D−Lir
+  We use ρi × δi to indicate the score of each token, where
+                                                                                                                                                                           |                         {z                         }
+                                                                                                                                                                                                                              overhead part
+  the tokens with higher scores are likely to be cluster centers.                                                                                                         ≈−2Lt Lv D+ i D(6DNi (1−x)+Ni2 (2+2x2 −4x−6(τ )2 ))−Lit 2 Liv
+                                                                                                                                                                                                                   P
+
+  Other tokens are then assigned to the nearest cluster center                                                                                                            ≈−2Lt Lv D+ i DNi (6D+2Ni )−Lit 2 Liv ,
+                                                                                                                                                                                      P
+
+  via cosine similarity. The FLOPs cost in this stage is Lr ×                                                                                                                                                                        (11)
+  (3Lr − 1) × 2D + Lr , where Lr = τ × N is the length of                                                                                                               where i ∈ {1, 2, . . . , Ω} and Ω is the number of total layers,
+  recycled tokens, C = θ ×Lr is the number of cluster centers,                                                                                                          and x = τ × θ is a very small decimal that can be ignored.
+  and τ and θ are hyperparameters.
+      Token Reconstruction. Having performed token aggre-
+  gation, the recycled tokens with similar semantics are clas-                                                                                                          4                         S PARSE VLM+
+  sified into the same group. Then, the tokens T ∈ RNk ×D
+  in the k th group are reconstructed into a new compressed                                                                                                             4.1                         Analysis of Text-Visual Attention Patterns
+  token Tk ∈ R1×D via the element-wise sum operation as                                                                                                                 In our conference version, we utilize the text-vision atten-
+                    XNk                                                                                                                                                 tion logits from LLM Transformer layers as a reference
+               Tk =        T[i], k ∈ {1, 2, . . . , C},      (10)                                                                                                       to quantify the relevance between visual tokens and text
+                                                       i=1
+                                                                                                                                                                        tokens for pruning decisions. Therefore, it is necessary to
+  where Nk is the token number of the k th group and the                                                                                                                conduct an in-depth investigation of text-vision attention
+  operation costs D × (Lr − C) FLOPs.                                                                                                                                   patterns, where more accurate reference sources enable
+                                                                                                                                                                        more precise estimation of visual token priorities. In par-
+  3.4                        Theoretical Analysis of Computational Complexity                                                                                           ticular, we focus on two phenomena: the Attention Gravity
+                                                                                                                                                                        phenomenon and the Attention Sink phenomenon.
+  We consider the computation of multi-head attention and
+  feed-forward network (FFN) modules in the FLOPs estima-
+  tion. Assuming N is the number of pruned tokens, D is the                                                                                                             4.1.1                           The Phenomenon of Attention Gravity
+  hidden state size, which is the same as the intermediate size                                                                                                         The original attention mechanism lacks positional aware-
+  in FFN, the FLOPs for one Transformer layer can be reduced                                                                                                            ness and does not encode relative distances for natural
+  by 6(N − C)D2 + 2(N − C)2 D. Besides, our partial step                                                                                                                language processing. In contrast, Positional Embeddings in
+  introduces minimal computation with the details provided                                                                                                              VLMs (e.g., commonly used RoPE [46]) incorporate relative
+
+                                                                                                                                                                    5
+                         What color is the batters clothing?                        How many sheep are there in the image?
+
+
+
+   Layer 0
+
+
+
+
+   Layer 8
+
+
+
+
+  Layer 16
+
+
+                   Head 6        Head 12       Head 18       Head 24               Head 6      Head 12        Head 18       Head 24
+
+Fig. 5. Visual attention maps between specified text tokens and visual tokens in LLaVA-1.5 7B. These two cases are randomly sampled from
+the VQAv2 dataset. The ones marked with yellow boxes are obvious sink tokens, which are unrelated to the corresponding text tokens.
+
+
+positional information by applying rotation matrices. There-           of the LLM decoder. It can be seen that positional bias
+fore, the Equation 1 should be rewritten as                            appears from the first layer and is more pronounced in the
+                                                                       shallower layers. This layer-wise analysis confirms that the
+                          (Rθ Q)(Rθ K)T + M
+                                              
+           A = Softmax            √              ,      (12)           attention distribution is not uniform but strongly shaped
+                                    D                                  by positional proximity, with tokens closer to the text token
+where Rθ ∈ RD×D is a block-diagonal rotation matrix, and               consistently receiving more weight. Such a pattern suggests
+M ∈ RL×L is a lower triangular causal mask ensuring                    that distance plays a critical role in governing cross-modal
+that each token attends only to itself and previous tokens.            interactions, beyond the semantic relevance alone.
+It means that the relative proximity between two words is                  We refer to this phenomenon as Attention Gravity, anal-
+vital, given that remote words should have less influence              ogous to the gravitational attraction between objects, where
+than adjacent words when faced with the current word [47].             closer objects experience a stronger pull, similarly causing
+    However, this mechanism confuses the intrinsic text-               the attention to focus primarily on neighboring tokens.
+vision attention pattern in VLMs, where the attention
+weights for vision tokens follow an exponential decay rel-             4.1.2 The Phenomenon of Attention Sink
+ative to their positional distance from the active text rater.         In practice, certain tokens may receive disproportionately
+In this scenario, higher attention scores do not fully corre-          high attention despite lacking visual or semantic relevance,
+late with richer visual information, leading to suboptimal             a phenomenon referred to as Attention Sink, which is
+sparsification performance. To gain deeper insights into this          widespread in ViT [48], LLM [49], and VLM [50], [51], [52].
+phenomenon, we devise two visualization experiments.                   So, attention in VLM does not always accurately capture the
+    On one hand, we visualize the retained frequency and               true correspondence between text and vision tokens.
+the average attention value of vision token candidates re-                 Inspired by [51], we perform a fine-grained visualization
+ceived from text tokens. Specifically, we prune 75% vision             of text-to-image attention maps in the LLaVA-1.5 model.
+tokens after the second LLM layer based on the attention               These maps are visualized at the level of individual at-
+logits A to enhance visualization clarity. The test cases              tention heads, enabling us to examine how different heads
+comprise 1, 000 image-text pairs randomly sampled from                 capture cross-modal interactions. As shown in Figure 5,
+the LLaVA Mix-665K [13], and the tested models are LLaVA-              irrelevant visual tokens (highlighted in yellow) consistently
+1.5 and InternVL3. The first column of Figure 4 reveals an in-         occupy semantically meaningless positions regardless of the
+tuitively positive correlation between the selected frequency          query content, which undermines accurate sparsification
+and the attention received, accompanied by a noticeable                and leads to performance degradation. More notably, we
+decay in text-visual attention as the vision token index de-           observe that it is not the average of attention maps, but
+creases. We analyze that in the input sequence of LLM, text            rather a small subset of attention heads, that yields inter-
+tokens are positioned after vision tokens, resulting in text           pretable and precise text-image alignments. We term these
+tokens showing greater attention towards adjacent vision               heads priority heads. For instance, as illustrated on the left
+tokens. This behavior originates from the long-term decay              side of Figure 5, the attention maps from the 12th head in the
+characteristic of rotary position embedding. On the other              8th and 16th layers effectively highlight regions of interest
+hand, to further investigate the layer-wise characteristics            corresponding to the given textual descriptions. Therefore,
+of this phenomenon, we divide all vision tokens into four              we argue that the problem boils down to identifying pri-
+equal parts based on their physical distances to text tokens.          ority attention heads that can provide accurate cross-modal
+The second column of Figure 4 visualizes the proportion                references while avoiding the attention sink issue, thereby
+of attention that these four parts receive in each layer               enhancing the accuracy of sparsification.
+
+                                                                   6
+4.2    Text-Visual Attention Gravity Correction                                               Query: Who scored the third goal in the Video?
+The phenomenon of Attention Gravity, where the text rater
+inaccurately identifies redundant visual tokens due to posi-
+tionally biased attention logits, highlights the need for cor-
+rection. As this drift primarily stems from the inductive bias
+introduced by positional encoding, we naturally propose to
+restore the true attention distribution by explicitly isolating
+and eliminating this positional prior for SparseVLM+.
+    Concretely, to decouple the positional bias from the
+original attention logits and recover a significance-driven
+attention pattern, we compute the positional-only attention
+logits, denoted as Gpos ∈ RL×L . This is achieved by feeding
+uniformly initialized queries and keys (i.e., Q = K = 1)
+through the positional rotation:
+                                                                                 Fig. 6. The Temporal Balanced Sparsification in SparseVLM+.
+                         pos     (Rθ 1)(Rθ 1)T
+                     G         =      √        ,                      (13)
+                                        D                                        image information and query text within individual at-
+where 1 ∈ RL×D is an all-one matrix simulating the absence                       tention heads, we adopt this measure as our criterion for
+of semantic information. This yields a closed-form estima-                       identifying priority heads. In particular, we first compute
+tion of the positional prior embedded in the attention logits.                   the aggregated attention intensity of each head:
+Then, given the original logits A, we define the gravity-                                              Lv
+                                                                                                    Lt X
+                                                                                                                (h)
+                                                                                                    X
+corrected attention logits Acor ∈ RL×L as:                                                 a(h) =             Ai,j ,   h ∈ {1, 2, . . . , H}.   (17)
+                                                                                                    i=1 j=1
+                                      A
+                       Acor =                  ,                      (14)       Then, we distinguish the priority heads as the top-Kp heads
+                                  (Gpos )τ + ϵ
+                                                                                 with the largest attention intensities for efficiency:
+where τ denotes the temperature parameter that controls
+                                                                                                H = TopKidx {a(h) }H
+                                                                                                                                
+the smoothness of the distribution, and ϵ is a small con-                                                             h=1 , Kp ,         (18)
+stant introduced to prevent division by zero. For instance,                      where H denotes the set of indices corresponding to the
+the models shown in Figure 4 adopt different temperature                         priority heads. Unless otherwise specified, we generally set
+settings: LLaVA-1.5 model uses a temperature of 1, whereas                       Kp = H/2, half of the total number of attention heads in
+InternVL3 model employs a higher value of 3 to soften.                           our experiments for simplicity.
+    This correction effectively reweights the text-vision at-                        Eventually, the sparsification priority matrix P in Equa-
+tention value by factoring out the positional influence, pre-                    tion 2 is recalculated to P+ based on Equation 14, 15 and 18,
+serving the true semantic distribution between tokens. To                        where the original A is replaced by the corrected matrix A+
+accommodate the attention gravity correction, we retain the                      defined as
+original positional encoding for the corresponding vision                                                     1 X (h)
+                                                                                                       A+ =          A .                   (19)
+tokens. During sparsification, only the position embedding                                                   Kp h∈H cor
+corresponding to the token is removed, rather than generat-
+                                                                                 In summary, we refine the text-visual attention alignment
+ing a fully new positional encoding as in SparseVLM.
+                                                                                 from both the token and head perspectives, enabling a more
+                                                                                 fine-grained attention-based token pruning strategy that
+4.3    Text-Visual Priority Heads Selection                                      enhances precision and yields further performance gains.
+To mitigate the impact of Attention Sink on vision token
+sparsification, it is crucial to accurately select the priority                  4.4   Temporal Balanced Sparsification
+heads, as discussed in Section 4.1.2. In Equation 1, we only                     To enhance sparsification efficacy in video-language model-
+present the formulation under a single attention head for                        ing, we propose a temporal-balanced token selection mech-
+simplicity. In practice, however, each LLM layer consists of                     anism for SparseVLM+. In the original conference version,
+multi-head self-attention, and we average across all heads                       token selection was performed solely via intra-frame textual
+to obtain A in the conference version:                                           query relevance, which operates only in the spatial domain.
+                                    H                                            Based on this, we introduce temporal diversity as a comple-
+                                 1 X (h)                                         mentary criterion, eliminating redundancies across frames.
+                         A=            A ,                            (15)
+                                 H h=1                                           It achieves a balanced consideration of both relevance and
+                                                            T
+                                                                !                diversity along the spatial-temporal dimensions.
+      (h)                  h      h                Qh K h                            Given the vision tokens of the f -th frame Hv
+                                                                                                                                             (f )
+                                                                                                                                                   ∈
+ A          = Attention(Q , K ) = Softmax           √               . (16)         Lv ×D                           Lr ×D
+                                                      Dh                         R       , the text raters Hr ∈ R        , and the guide token
+                                                                                 embeddings from previously selected tokens Hs ∈ RLs ×D .
+Formally, A(h) ∈ RLt ×Lv denotes the text-to-visual
+                                          √           atten-                         In the spatial domain, we adopt the updated sparsifica-
+tion map of the h-th attention head, where Dh is its hidden                      tion priority matrix P+ , utilize Equation 3 to represent the
+dimension. H is the total number of heads.                                       relevance of each visual token to the text rater:
+    Based on the experimental analysis in [52], where at-                              (f )    1 XL r      (f )
+tention sum effectively quantifies the relevance between                              si =               P        , i ∈ {1, 2, . . . , Lv }.     (20)
+                                                                                              Lr     j=1 +(i),(j)
+
+                                                                             7
+    In the temporal domain, to encourage diversity and              5.1.2   Main Results
+reduce redundancy across frames, we define the diversity            In Table 1, we present the performance of LLaVA-1.5 7B
+score of each visual token as its average Euclidean distance        equipped with SparseVLM on image understanding bench-
+[53] to its nearest Kg neighbors in the guide tokens Hs ,           marks. To intuitively assess the performance, we present
+where                                                               the results in percentage format for comparative analysis,
+                (f )   1 X        (f )
+              di =           ∥Hv,i − Hs,k ∥2 ,           (21)       along with the accuracy of the vanilla model with the 100%
+                      Kg                                            upper limit. We set 3 vision token count configurations (192,
+                       (f )                                        128, and 64) to comprehensively check the advantages of
+and k ∈ TopKmin ∥Hv,i − Hs,k ∥2 , Kg .
+                                                                    SparseVLM. When pruning from 576 to 192 tokens, the
+    Then, to combine relevance and diversity, we normalize
+                                                                    SparseVLM only decreases the average accuracy by 1.9%
+each score to the range [0, 1]. The final priority score is
+                                                                    without additional training and exceeds ToMe [71] 9.3%.
+obtained by multiplying the normalized relevance and di-
+                                                                    When only 64 tokens are kept, our method outperforms
+versity scores element-wise. This joint formulation enforces
+                                                                    FastV [22] by a significant margin of 15.9%, while ToMe per-
+that the retained visual tokens are simultaneously informa-
+                                                                    forms the worst due to its direct merging. Furthermore, we
+tive in the spatial domain and diverse across the temporal
+                                                                    compare the recent method PDrop [32] with its training-free
+dimension:
+                        (f )  (f )  (f )                            version, which has lower FLOPs computations. However,
+                      Pi = s̃i · d˜i ,                  (22)        SparseVLM outperforms it in accuracy and latency, which
+          (f )    (f )                                              are the most crucial metrics for practical deployment.
+where s̃i and d˜i denote the normalized relevance and                   Building on the conference version, SparseVLM+ in-
+diversity scores, respectively. Finally, the top-K vision to-       troduces further improvements. Under the 192-token set-
+kens in the f -th frame with the highest final scores P (f )        ting, it achieves only a 0.4% relative accuracy drop, and
+are selected to reserve. By balancing spatial relevance with        even maintains fully lossless performance on MMBench
+temporal diversity, our method preserves the integrity of           and MME, which is remarkable. In addition, its inference
+video-level understanding after sparsification, leading to          latency is further reduced compared to SparseVLM, since
+further performance improvements.                                   the costly rank computation has been removed and replaced
+                                                                    with a fixed pruning ratio strategy. Moreover, SparseVLM+
+                                                                    consistently achieves the best retained performance across
+5     E XPERIMENTS                                                  all token sparsification ranges. Notably, under extremely
+In this section, we evaluate SparseVLM+ across diverse              low token budgets, it outperforms PruMerge+ by 5.2%
+vision-language architectures and model sizes on compre-            and surpasses SparseVLM by 2.0%, while simultaneously
+hensive multimodal benchmarks. The assessment covers im-            achieving lower latency and computational cost. The more
+age and video understanding tasks to verify our advantages          precise text–visual alignment pattern enables SparseVLM+
+in generality, efficacy, and efficiency.                            to accurately retain useful visual tokens and significantly
+                                                                    raises the upper bound of attention-based methods.
+                                                                        Figure 7 visualizes the performance of MGM 7B sparsi-
+5.1     Image Understanding Tasks                                   fied by SparseVLM on POPE, TextVQA, and GQA. We find
+5.1.1    Experimental Setup                                         that our framework has an obvious advantage over FastV
+                                                                    and ToMe. With the reduction of tokens, the gap between
+    Datasets. For image-based multimodal evaluation, we
+                                                                    FastV and SparseVLM is increasing sharply. The reason is
+conduct experiments on fifteen widely adopted bench-
+                                                                    that, compared to FastV and ToMe, the text-aware strategy
+marks, covering diverse tasks: VQAv2 (VQAV2 ) [54] and
+                                                                    enables us to accurately locate visual tokens with more
+GQA [55] for general visual understanding; SQA [56] and
+                                                                    details, while the recycling of pruned tokens further reduces
+MMMU [57] for multimodal reasoning; VQAText (TextVQA)
+                                                                    information loss. The red curve representing SparseVLM+
+[58], AI2D [59], and ChartQA [60] for optimal character
+                                                                    clearly widens the gap from SparseVLM as the number of
+recognition; MME [61], SEED-Bench (SEED) [62], and MM-
+                                                                    tokens decreases. Its pruning performance on both LLaVA
+Bench (MMB) [63] for comprehensive evaluation; MMStar
+                                                                    and MGM models further demonstrates its robustness.
+[64] and MMVP [65] for vision-centric perception; MathVista
+[66] for challenging mathematical reasoning; RealWorldQA
+[67] for evaluating robustness in understanding real-world          5.1.3   Results on Larger Size Architectures
+scenes. and POPE [68] for hallucination assessment.                 To examine whether the improved text–visual alignment
+    Models. We comprehensively validate our methods                 pattern generalizes well to larger-sized vision-language
+on six VLM architectures: LLaVA-1.5 [16], Mini-Gemini               model architectures, we further evaluate our SparseVLM+
+(MGM) [10] for base models; Qwen2.5-VL [25] and LLaVA-              on LLaVA-1.5 13B [13] and LLaVA-1.6 34B [72].
+OneVision [26] for advanced models; ConvLLaVA [69], and                 Size of 13B. Table 2 presents the results on LLaVA-1.5
+Cambrican-1 [70] for models with various vision encoders.           13B. When retaining 256 tokens (a 55.6% reduction), Spar-
+    Comparison Methods. We compare SparseVLM+ with                  seVLM+ maintains the full relative accuracy of the vanilla
+six advanced visual token compression methods: (1) ap-              model, indicating that it effectively preserves nearly all
+proaches that prune visual tokens inside the LLM, including         beneficial visual information. Under more aggressive sparsi-
+FastV [22], PDrop [32], and SparseVLM [27]; (2) approaches          fication settings (128 and 64 tokens), SparseVLM+ continues
+that perform early pruning before the LLM, including                to outperform VisionZip and SparseVLM, demonstrating
+LLaVA-Prumerge+ [23], VisionZip [29], and VisPruner [30].           stable behavior as the available token budget decreases.
+
+                                                                8
+                                                                     TABLE 1
+Comprehensive evaluation of pruning methods on LLaVA-1.5 7B under varying vision token configurations. The vanilla number of vision
+ tokens is 576. The first line of each method is the raw accuracy of benchmarks, and the second line is the proportion relative to the upper limit.
+
+
+Method                VQAV2 GQA MMB             MME     POPE     SQA     SEED VQAText MMMU            Rel. Acc (%)     FLOPs (T)      Latency (ms)
+                                                          Upper Bound, 576 Tokens (100%)
+                         78.5    61.9    64.6   1864      85.9   69.5    60.3     58.3    36.3
+Vanilla                                                                                                   100              4.62            57.82
+                        100%    100%    100%    100%     100% 100% 100% 100%             100%
+                                                           Retain 192 Tokens (↓ 66.7%)
+                        68.0  54.3  60.5         1563    72.4    65.2    53.1    52.1        33.4
+ToMe (ICLR23)                                                                                         88.8 (↓ 11.2)        2.05            34.06
+                       86.6% 87.7% 93.5%        83.9%   84.3% 93.8% 88.1% 89.5%             92.0%
+                        67.1  52.6  61.0         1605    64.8     69.1  52.1         52.5    34.3
+FastV (ECCV24)                                                                                        88.5 (↓ 11.5)        2.11            34.87
+                       85.5% 85.0% 94.4%        86.1%   75.4%    99.4% 86.4%        90.1%   94.5%
+                        75.1  57.1  63.2         1766    82.3  70.2   54.7           56.1    35.5
+PDrop (CVPR25)                                                                                        95.8 (↓ 4.2)         2.03            36.74
+                       95.7% 92.2% 97.8%        94.7%   95.8% 101.0% 90.7%          96.2%   97.8%
+                        76.9  59.6  63.7         1789  86.0   68.7  58.1             57.6    36.0
+VisPruner (ICCV25)                                                                                    98.0 (↓ 2.0)         1.82            35.19
+                       98.0% 96.3% 98.6%        96.0% 100.0% 98.8% 96.4%            98.8%   98.9%
+                        77.0  59.5  64.1         1787    85.3     68.7  58.7         57.8    35.9
+SparseVLM                                                                                             98.1 (↓ 1.9)         2.14            36.50
+                       98.1% 96.1% 99.2%        95.9%   99.3%    98.8% 97.3%        99.1%   98.9%
+                        77.9  60.9  64.6   1877   85.6  69.9   59.8                  58.1    36.2
+SparseVLM+                                                                                            99.6 (↓ 0.4)         1.98            35.60
+                       99.2% 98.4% 100.0% 100.1% 99.7% 100.6% 99.2%                 99.7%   99.7%
+                                                           Retain 128 Tokens (↓ 77.8%)
+                        63.0  52.4  53.3         1343    62.8    59.6    50.9    49.1        34.1
+ToMe (ICLR23)                                                                                         82.3 (↓ 17.7)        1.62            30.00
+                       80.2% 84.7% 82.4%        72.1%   73.1% 85.8% 84.4% 84.4%             93.9%
+                        61.8  49.6  56.1         1490    53.4     68.6  48.1         50.5    34.9
+FastV (ECCV24)                                                                                        83.2 (↓ 16.8)        1.70            30.70
+                       78.7% 80.1% 86.8%        79.9%   62.2%    98.7% 79.8%        86.6%   96.1%
+                        72.9  56.0  61.1         1664    82.3  69.9   53.3           55.1    35.8
+PDrop (CVPR25)                                                                                        94.0 (↓ 6.0)         1.62            37.77
+                       92.9% 90.5% 95.4%        89.3%   95.8% 100.6% 88.4%          94.5%   98.6%
+                        75.6  57.6  62.0         1432    83.2     68.9  56.1         56.8    37.9
+VisionZip (CVPR25)                                                                                    95.4 (↓ 4.6)         1.60            32.30
+                       96.3% 94.0% 97.1%        78.4%   98.5%    99.4% 93.0%        97.8%   104.4%
+                        76.2  58.4  64.5         1746    85.0     68.6  58.2         56.7    35.6
+SparseVLM                                                                                             97.2 (↓ 2.8)         1.72            33.28
+                       97.1% 94.3% 99.8%        93.7%   99.0%    98.7% 96.5%        97.3%   98.1%
+                        77.0  59.5  64.8   1811          85.2  70.1   59.0           57.7    36.4
+SparseVLM+                                                                                            98.8 (↓ 1.2)         1.65            32.73
+                       98.1% 96.1% 100.3% 97.2%         99.2% 100.9% 97.8%          99.0%   100.3%
+                                                            Retain 64 Tokens (↓ 88.9%)
+                        57.1  48.6  43.7         1138    52.5     50.0    44.0    45.3       32.4
+ToMe (ICLR23)                                                                                         72.5 (↓ 27.5)        1.19            26.52
+                       72.7% 78.5% 67.5%        61.1%   61.1% 71.9% 73.0% 77.8%             89.3%
+                        55.0  46.1  47.2         1255    38.2     68.7  43.7         47.8    34.0
+FastV (ECCV24)                                                                                        75.2 (↓ 24.8)        1.29            27.30
+                       70.1% 74.5% 73.1%        67.3%   44.5%    98.8% 72.5%        82.0%   93.7%
+                        69.2  41.9  33.3         1092    55.9     69.2  40.0         45.9    34.9
+PDrop (CVPR25)                                                                                        73.8 (↓ 26.2)        1.18            43.41
+                       80.1% 67.7% 51.6%        58.6%   65.1%    99.6% 66.3%        78.7%   96.1%
+                        67.4  54.9  59.3         1198    77.4     68.6  52.9         53.0    33.7
+PruMerge+ (ICCV25)                                                                                    87.9 (↓ 12.1)        1.36            31.50
+                       85.9% 88.7% 91.8%        64.3%   90.1%    98.7% 87.7%        90.9%   92.8%
+                        70.2  53.8  60.1         1589    77.5  69.8   52.2           53.4    35.1
+SparseVLM                                                                                             91.1 (↓ 8.9)         1.30            29.89
+                       89.4% 86.9% 93.0%        85.2%   90.2% 100.4% 86.6%          91.6%   96.7%
+                        70.7  54.3  61.5         1710    78.4  70.2   53.6           53.9    36.0
+SparseVLM+                                                                                            93.1 (↓ 6.9)         1.23            28.66
+                       90.1% 87.7% 95.2%        91.7%   91.3% 101.0% 88.9%          92.5%   99.2%
+
+
+
+    Size of 34B. Table 3 summarizes the evaluation results                  scale vision–language models, suggesting its practical rele-
+on the larger LLaVA-1.6 34B model. With 384 tokens, Sparse-                 vance for pruning even more substantial architectures.
+VLM+ reaches a relative accuracy of 97.1%, and the margins
+remain stable compared with VisPruner as the token budget                   5.1.4    Results on Advanced Architectures
+becomes increasingly constrained. The improvements are
+observed across all benchmarks (POPE, SEED, VQAText , and                   To validate the applicability of SparseVLM+ to more ad-
+GQA), indicating that the proposed pruning strategy scales                  vanced architectures, we conduct pruning experiments on
+effectively to large architectures.                                         Qwen2.5-VL 7B [25] and LLaVA-OneVision 7B [26] models.
+                                                                               Qwen2.5-VL. As one of the most influential and top-
+   In summary, these findings indicate that SparseVLM+                      performing open-source vision-language models, the prun-
+serves as a reliable sparsification mechanism across large-                 ing effectiveness on Qwen2.5-VL is particularly noteworthy.
+
+                                                                        9
+                                  POPE                                                         TextVQA                                                         GQA
+                       Baseline                                                       Baseline                                                      Baseline
+            80                                                                                                                          60
+                                                                         60
+ Acc. (%)
+
+
+
+
+                                                              Acc. (%)
+
+
+
+
+                                                                                                                             Acc. (%)
+            60           FastV                                                          FastV                                           55            FastV
+                         ToMe                                            50             ToMe                                                          ToMe
+            40           SparseVLM                                                      SparseVLM                                       50            SparseVLM
+                         SparseVLM+                                                     SparseVLM+                                                    SparseVLM+
+            20                                                                                                                          45
+                         Baseline                                        40             Baseline                                                      Baseline
+                 500     400          300     200     100                     500       400       300       200     100                       500     400      300      200      100
+                           Vision Tokens                                                  Vision Tokens                                                 Vision Tokens
+Fig. 7. Performance of MGM w/ SparseVLM+ on three multimodal benchmarks. The horizontal axis represents the remaining number of vision
+tokens, while the vertical axis represents the accuracy after percentage normalization.
+
+                             TABLE 2                                                                                            TABLE 3
+   Performance of SparseVLM+ on LLaVA-1.5 13B. Here, we fix the                                       Performance of SparseVLM+ on LLaVA-1.6 34B. Here, we fix the
+               vanilla number of vision tokens to 576.                                                           vanilla number of vision tokens to 1176.
+
+     Method                 POPE            SEED    VQAText       GQA               Rel. Acc            Method            POPE               SEED    VQAText         GQA      Rel. Acc
+                            Upper Bound, 576 Tokens (100%)                                                                Upper Bound, 1176 Tokens (100%)
+     Vanilla                   86.1         62.8     61.2           63.3             100%               Vanilla            80.2              65.2       60.2         62.6      100%
+                               Retain 256 Tokens (↓ 55.6%)                                                                  Retain 384 Tokens (↓ 67.3%)
+     FastV                     84.1         59.2     59.6           59.9             96.0%              FastV              74.1              62.8       56.7         58.1      93.8%
+     VisionZip                 86.0         61.2     61.1           61.0             98.4%              VisPruner          75.6              64.3       57.7         59.0      95.7%
+     SparseVLM                 86.2         61.7     60.5           61.1             98.4%              SparseVLM          75.9              64.2       58.1         59.0      95.9%
+     SparseVLM+                86.8         62.5     61.4           63.0            100.0%              SparseVLM+         76.5              65.4       58.4         60.1      97.1%
+                               Retain 128 Tokens (↓ 77.8%)                                                                  Retain 256 Tokens (↓ 78.2%)
+     FastV                     76.7         57.9     56.7           56.9             91.0%              FastV              68.1              60.3       53.5         54.6      88.2%
+     VisionZip                 85.0         60.0     60.1           59.4             96.6%              VisPruner          71.8              61.6       56.1         56.2      91.6%
+     SparseVLM                 84.6         60.2     59.5           59.0             96.1%              SparseVLM          72.3              62.0       56.0         57.0      92.2%
+     SparseVLM+                85.1         61.4     60.7           61.3             98.2%              SparseVLM+         73.2              63.0       56.4         57.3      93.2%
+                                Retain 64 Tokens (↓ 88.9%)                                                                  Retain 128 Tokens (↓ 89.1%)
+     FastV                     60.4         50.4     51.9           52.1             79.4%              FastV              44.5              52.6       46.4         46.5      70.8%
+     VisionZip                 78.2         55.7     56.8           56.8             90.5%              VisPruner          62.1              56.7       50.2         52.0      82.4%
+     SparseVLM                 77.8         56.2     56.6           56.3             90.3%              SparseVLM          64.2              57.5       50.7         52.4      83.8%
+     SparseVLM+                78.9         57.5     57.1           57.6             91.9%              SparseVLM+         64.9              58.5       51.8         52.8      85.0%
+
+
+Here, we fix the input resolution at 1008 × 1008, resulting                                           setting, SparseVLM+ is 0.4 points lower than VisionZip on
+in 1, 296 visual tokens. Table 4 shows that after a 60.5%                                             GQA, it still surpasses its predecessor SparseVLM by 3.3
+reduction in visual tokens, Qwen2.5-VL with SparseVLM+                                                points, indicating that the improved text-visual alignment
+even exhibits a slight performance gain (100.7% relative                                              remains reliable even under highly sparse token budgets.
+accuracy). For instance, on the MathVista, it improves by
+                                                                                                      5.1.5 Results on Various Visual Encoder Architectures
+0.5 points, indicating that our method accurately removes
+vision tokens that would interfere with the decision-making.                                          To further validate the generality of SparseVLM+ beyond a
+Even under extreme pruning (80.2% reduction), Sparse-                                                 single ViT-based encoder, we evaluate it on two represen-
+VLM+ maintains 96.9% of the original performance, out-                                                tative, diverse visual encoder architectures: a hierarchical
+performing advanced methods such as VisPruner.                                                        vision encoder (ConvLLaVA [69]) and a model equipped
+                                                                                                      with multiple vision encoders (Cambrian-1 [70]).
+   LLaVA-OneVision. As the latest iteration of one of the                                                 Hierarchical Vision Encoder. Table 6 reports results
+earliest VLMs built on vision-language instructions, LLaVA-                                           on ConvLLaVA 7B, which employs a convolution-based
+OneVision 7B serves as a strong testbed for evaluating prun-                                          hierarchical visual backbone. Despite the architectural dif-
+ing stability. Because using a fixed number of tokens sub-                                            ferences, SparseVLM+ consistently delivers the strongest
+stantially degrades the performance of LLaVA-OneVision,                                               performance under all retained token budgets. When un-
+we adopt dynamic-resolution inputs and control sparsity                                               der 66.7% reduction, SparseVLM+ preserves 99.2% of the
+through the pruning ratio. As shown in Table 5, Sparse-                                               original accuracy, nearly lossless. Notably, it excels on Real-
+VLM+ consistently achieves higher average performance                                                 WorldQA, achieving 59.4 accuracy with 192 tokens, outper-
+across all pruning ratios, with gains ranging from 1.0%                                               forming PDrop by 1.9 and SparseVLM by 1.4. These results
+to 1.8%, further demonstrating its robust generalization                                              demonstrate that SparseVLM+ remains robust even under
+compared with VisionZip. Although under the 20% pruning                                               hierarchical and convolutional visual representations.
+
+                                                                                                 10
+                           TABLE 4                                                                 TABLE 5
+    Performance comparison of various pruning methods on                 Performance comparison on LLaVA-OneVision 7B. The vanilla
+    Qwen2.5-VL 7B. The vanilla number of vision tokens is 1296.                   number of vision tokens is dynamically set.
+
+ Method        GQA POPE MMStar AI2D Mathvista Rel. Acc                    Method       GQA MME MMStar AI2D SEED Rel. Acc
+                 Upper Bound, 1296 Tokens (100%)                                           Upper Bound, 100% Tokens
+ Vanilla       59.7     85.5     60.4    80.1      25.1   100.0%          Vanilla       62.3   1998      61.8      81.4   72.1   100.0%
+                   Retain 512 Tokens (↓ 60.5%)                                                 Retain Ratio: 40%
+ FastV         57.7     84.6     58.4    78.4      24.6    97.6%          FastV         60.2   1959      55.5      78.3   70.5   95.7%
+ VisPruner     59.0     85.3     58.7    79.4      24.8    98.7%          VisionZip     61.5   1989      57.6      77.9   70.5   97.0%
+ SparseVLM     58.0     85.5     60.3    79.9      24.7    99.0%          SparseVLM     61.1   1963      56.9      79.7   71.2   97.0%
+ SparseVLM+    59.2     86.7     60.9    80.1      25.6   100.7%          SparseVLM+    61.9   1963      58.4      80.1   71.6   98.0%
+                   Retain 384 Tokens (↓ 70.4%)                                                 Retain Ratio: 30%
+ FastV         55.0     82.5     56.0    77.6      23.8    94.6%          FastV         58.1   1921      53.6      75.9   69.1   93.0%
+ VisPruner     58.0     84.7     58.7    78.5      24.8    98.0%          VisionZip     60.9   1984      55.2      76.4   69.8   95.4%
+ SparseVLM     56.9     85.2     58.3    79.2      24.3    97.4%          SparseVLM     60.1   1990      55.9      78.0   70.5   96.0%
+ SparseVLM+    58.5     86.5     59.7    79.6      24.9    99.3%          SparseVLM+    61.4   1990      57.0      79.1   71.1   97.2%
+                   Retain 256 Tokens (↓ 80.2%)                                                 Retain Ratio: 20%
+ FastV         50.9     77.4     49.8    73.3      23.1    88.4%          FastV         53.7   1678      50.4      71.8   65.7   86.2%
+ VisPruner     56.8     83.8     56.4    78.2      24.1    96.0%          VisionZip     60.1   1943      52.6      75.3   68.3   93.2%
+ SparseVLM     54.2     83.0     55.5    77.5      23.9    94.3%          SparseVLM     56.4   1847      53.2      74.3   67.5   90.8%
+ SparseVLM+    57.2     85.0     56.9    77.8      24.6    96.9%          SparseVLM+    59.7   1959      54.2      76.5   70.2   94.6%
+
+                         TABLE 6                                                                 TABLE 7
+    Performance comparison of various pruning methods on                  Performance comparison of various pruning methods on
+    ConvLLaVA 7B. The number of original vision tokens is 576.            Cambrian-1 13B. The number of original vision tokens is 576.
+
+  Method       RealWorldQA SEED VQAText MMMU Rel. Acc                     Method       MMB MathVista ChartQA MMVP Rel. Acc
+                  Upper Bound, 576 Tokens (100%)                                        Upper Bound, 576 Tokens (100%)
+  Vanilla             59.8       70.3    65.8      35.8   100%            Vanilla       75.0      47.6          72.2      41.3   100%
+                   Retain 192 Tokens (↓ 66.7%)                                            Retain 192 Tokens (↓ 66.7%)
+  PDrop               57.5       65.6    64.4      34.4   94.3%           PDrop         72.8      45.6          71.3      40.1   96.1%
+  SparseVLM           58.0       68.2    64.2      34.4   95.8%           SparseVLM     73.7      45.3          70.6      40.6   96.5%
+  SparseVLM+          59.4       70.0    65.2      35.7   99.2%           SparseVLM+    74.4      46.6          71.4      41.2   98.0%
+                   Retain 128 Tokens (↓ 77.8%)                                            Retain 128 Tokens (↓ 77.8%)
+  PDrop               55.5       62.8    62.2      33.7   90.2%           PDrop         71.2      42.6          66.4      37.0   90.3%
+  SparseVLM           57.0       67.8    63.8      34.6   94.4%           SparseVLM     72.0      43.0          68.3      37.8   92.0%
+  SparseVLM+          58.6       68.8    65.0      35.8   98.2%           SparseVLM+    73.0      43.5          69.1      39.0   93.6%
+                      Retain 64 Tokens (↓ 88.9%)                                          Retain 64 Tokens (↓ 88.9%)
+  PDrop               48.4       49.2    54.0      33.3   78.2%           PDrop         66.0      37.1          59.3      33.9   81.0%
+  SparseVLM           53.0       60.5    59.9      33.6   86.3%           SparseVLM     67.9      36.4          58.6      35.5   82.4%
+  SparseVLM+          54.4       62.6    60.9      35.0   90.0%           SparseVLM+    69.3      37.4          60.0      36.0   84.0%
+
+
+    Multiple Vision Encoders. We further evaluate the                   compatibility with a wide range of visual encoder designs,
+pruning robustness on Cambrian-1 13B, a model integrating               which [CLS]-based approaches [29], [30] fail to achieve.
+four multiple visual encoders, including SIGLIP [73], CLIP
+[74], DINOv2 [75], and ConvNeXt [76], to support diverse                5.2   Video Understanding Tasks
+visual tasks. As shown in Table 7, SparseVLM+ achieves the
+                                                                        5.2.1 Experimental Setup
+highest accuracy across all token retention ratios. At the 128
+tokens setting, it retains 93.6% of the original performance,              Datasets. We validate SparseVLM+ on eight common
+significantly surpassing SparseVLM and PDrop. These re-                 video understanding benchmarks, including TGIF-QA [77],
+sults confirm that SparseVLM+ generalizes effectively to                MSVD-QA [78], MSRVTT-QA [78], ActivityNet-QA [79],
+multi-encoder vision systems, where feature representations             TempCompass [80], LongVideoBench [81], MLVU [82], and
+are more heterogeneous and challenging.                                 VideoMME [83], where video-question pairs and video
+                                                                        lengths are highly disproportionate. We employ the Video-
+    The consistent gains observed across structurally dis-              ChatGPT [84] evaluation framework for the first four bench-
+tinct visual backbones, including MGM, ConvLLaVA,                       marks and lmms-eval [85] for the remaining four.
+and Cambrian-1, further validate the robustness and                        Models. We comprehensively validate our methods on
+architecture-agnostic nature of SparseVLM+, demonstrating               two video-language models, namely Video-LLaVA [15] and
+
+                                                                   11
+                                                             TABLE 8
+ Performance comparison of various pruning methods on Video-LLaVA. The original number of video tokens is 2048, while our experiment
+                                         prunes it down to 198 tokens (a 90.3% reduction).
+
+
+                             TGIF                          MSVD                          MSRVTT                    ActivityNet                          Avg.
+  Method
+                    Acc. ↑      Score ↑        Acc. ↑          Score ↑            Acc. ↑       Score ↑          Acc. ↑       Score ↑         Acc. ↑            Score ↑
+
+                     18.9           2.54            72.0           3.95            57.1          3.45            43.6             3.81
+  Vanilla                                                                                                                                        47.9           3.44
+                    100%            +0.00       100%               +0.00           100%         +0.00           100%             +0.00
+
+                     10.2           2.29            58.3           3.62            52.3          3.42            41.3             3.76
+  FastV                                                                                                                                          40.5           3.27
+                    54.0%           -0.34       81.0%              -0.33          91.6%         -0.03           94.7%            -0.12
+
+                     14.9           2.41            71.7           3.94            56.1          3.43            45.1             3.81
+  SparseVLM                                                                                                                                      47.0           3.40
+                    78.8%           -0.13       99.6%              -0.01          98.3%         -0.02           103.4%           -0.00
+
+                     15.2           2.44            72.1           3.99            58.1          3.53            52.7             3.91
+  SparseVLM+                                                                                                                                     49.5           3.47
+                    80.4%           -0.10      100.1%              +0.04          101.8%        +0.08           120.9%           +0.10
+
+                                                            TABLE 9
+        Performance comparison of various pruning methods across video understanding benchmarks on LLaVA-OneVision 7B.
+
+
+                              Temp   LongVideo                                         VideoMME
+                                                           MLVU
+   Method                    Compass   Bench                          Overall Short Medium               Long      Rel. Acc (%) FLOPs (T) Latency (ms)
+                              5∼30s         1∼60m          3∼120m 1∼60m 1∼3m                3∼30m       30∼60m
+   Vanilla                     64.8          56.6           62.9           58.5    68.9       55.8       48.3            100.0           49.93            499.26
+                                                                     Retention Ratio: 25%
+   FastV (ECCV24)              63.3          54.4           59.3           56.0    66.2       53.7       46.6      96.1 (↓ 3.9)          13.00            153.70
+   FrameFusion (ICCV25)        63.1          55.0           61.5           57.5    67.6       54.3       48.5      98.0 (↓ 2.0)          13.48            182.96
+   SparseVLM                   63.1          54.7           61.0           57.3    67.9       55.2       47.1      97.7 (↓ 2.3)          13.05            169.15
+   SparseVLM+                  64.0          55.6           61.3           57.8    69.3       56.1       47.9      99.1 (↓ 0.9)          13.08            174.52
+                                                                     Retention Ratio: 20%
+   FastV (ECCV24)              62.5          53.9           57.9           54.2    62.6       52.6       46.3      93.8 (↓ 6.2)          10.62            133.59
+   FrameFusion (ICCV25)        62.3          54.3           60.7           56.7    66.8       54.2       47.3      96.8 (↓ 3.2)          11.07            142.96
+   SparseVLM                   62.7          53.7           61.0           56.7    66.7       54.7       47.6      96.9 (↓ 3.1)          10.56            136.67
+   SparseVLM+                  63.2          55.6           61.4           57.1    68.2       54.3       48.0      98.1 (↓ 1.9)          10.58            141.48
+                                                                     Retention Ratio: 15%
+   FastV (ECCV24)              60.9          50.9           56.6           51.5    58.6       51.2       44.3      89.9 (↓ 10.1)         8.28             112.20
+   FrameFusion (ICCV25)        61.8          53.1           58.4           55.3    65.2       53.2       46.3      94.6 (↓ 5.4)          8.70             134.30
+   SparseVLM                   61.7          53.0           59.0           52.9    62.6       51.1       44.6      92.6 (↓ 7.4)          8.27             120.37
+   SparseVLM+                  62.6          54.2           60.1           55.8    65.8       53.8       47.7      96.2 (↓ 3.8)          8.28             125.56
+
+
+LLaVA-OneVision [26], which represent diverse architec-                                14.7% higher than 80.3% of FastV. (From the GPT score
+tural designs and varying visual encoder configurations.                               perspective, SparseVLM only loses 0.04 points compared
+   Comparison Methods. We compare SparseVLM+ with                                      to 0.17 points of FastV.) These improvements suggest that
+three advanced visual token compression methods: (1)                                   when handling video modality containing temporal fea-
+general-purpose approaches for pruning visual tokens, in-                              tures, SparseVLM continues to deliver strong performance,
+cluding FastV [22] and SparseVLM [27]; (2) video-specific                              generating accurate responses to diverse questions while
+pruning approaches, i.e., FrameFusion [86], especially de-                             utilizing significantly fewer tokens. This achieves an effec-
+signed to handle temporal redundancy across frames.                                    tive trade-off between inference efficiency and model perfor-
+                                                                                       mance. Our SparseVLM+ further surpasses SparseVLM by
+5.2.2   Main Results                                                                   an average of 2.5 points across four benchmarks, primarily
+                                                                                       due to the introduction of temporal-balanced sparsification.
+In Table 8, we set the Video-LLaVA with 2048 video tokens
+                                                                                       For instance, SparseVLM+ delivers a 2.0 points increase over
+as our upper bound for an overall average accuracy of
+                                                                                       SparseVLM on MSRVTT [78], corresponding to a relative
+100.0% and a score of +0.00. To make a fair comparison,
+                                                                                       gain of approximately 3.5%, which further confirms the
+we both preserve 198 vision tokens (90.3% pruning ratio)
+                                                                                       necessity of temporal de-redundancy.
+for FastV [22] and SparseVLM. It is clear that our approach
+consistently outperforms FastV across all benchmarks, both                                The results in Table 9 further provide a comprehen-
+in accuracy (Acc.) and GPT evaluation score. SparseVLM                                 sive comparison of different pruning strategies on LLaVA-
+achieves a total average accuracy of 95.0%, a significant                              OneVision on four more video understanding benchmarks.
+
+                                                                                  12
+                           TABLE 10                                                       Text VQA (Acc.)                             POPE (Acc.)
+Ablation study on token recycling in SparseVLM. Experiments are        53.8
+          conducted on GQA and POPE on LLaVA-1.5 7B.                                                                                                                80.0
+                                                                       53.6
+                                                                                                                                                          77.5
+                                                                                                             53.4                                                   77.5
+                                                                       53.4
+                                 Tokens                                                                                                     74.8
+        Method                                         Avg.            53.2                                                                                         75.0
+                      64       96      128    192
+                                                                                                 53.0
+                             on GQA                                    53.0                                                                                         72.5
+      SparseVLM       53.8    56.4     58.4   59.5     57.0            52.8                                                                                         70.0
+      w/o recycling   52.2    55.2     58.1   59.4     56.2                        52.6
+                                                                       52.6
+                                                                                                                                                                    67.5
+                             on POPE                                                                                          66.1
+                                                                       52.4
+      SparseVLM       77.5    81.9     85.0   85.3     82.4                                                                                                         65.0
+                                                                       52.2
+      w/o recycling   72.8    77.5     83.7   85.2     79.8
+                                                                       52.0                                                                                         62.5
+                                                                              All Tokens All Text Text Raters               All Tokens All Text Text Raters
+
+Here, we fix the original number of tokens to 6273 and
+report the pruning results under retention ratios of 25%,              Fig. 8. Ablation study of text raters in SparseVLM.
+20%, and 15%. Notably, compared with prior pruning ap-                                            TABLE 11
+proaches, SparseVLM+ achieves the smallest relative accu-              Ablation study on attention gravity correction (AGC) and priority
+                                                                       heads selection (PHS) in SparseVLM+. Experiments are conducted
+racy drop at every ratio. For example, it prunes 75% of                              on GQA and SEED on LLaVA-1.5 7B.
+the tokens while still maintaining 99.1% of the accuracy.
+Additionally, SparseVLM+ consistently excels on long-video
+                                                                                                                         Tokens
+benchmarks, particularly LongVideoBench [81] (+1.9) and                  AGC                PHS                                                                  Avg.
+                                                                                                        64             96            128           192
+VideoMME-Long [83] (+3.1) relative to SparseVLM, where
+temporal redundancy is significant. This pattern validates                                                          on GQA
+the benefit of our temporal-balanced sparsification, which                    ✗              ✗          53.8          56.4           58.4          59.5          57.0
+more reliably suppresses temporally redundant tokens. Im-                     ✗              ✓          54.0          57.2           58.7          59.6          57.4
+portantly, compared with SparseVLM, our method achieves                       ✓              ✗          54.1          57.7           59.3          60.6          57.9
+substantial improvements (up to 3.6%) while introducing                       ✓              ✓          54.3          58.3           59.5          60.9          58.3
+only minimal additional computational overhead (up to 0.03                                                          on SEED
+TFLOPs and 4ms in latency), offering a superior trade-off                     ✗              ✗          52.2          56.1           58.2          58.7          56.3
+among accuracy, computational cost, and latency.                              ✗              ✓          52.6          56.7           58.4          58.8          56.6
+                                                                              ✓              ✗          53.3          57.9           58.7          59.7          57.4
+6     A NALYSIS                                                               ✓              ✓          53.6          58.3           59.0          59.8          57.7
+6.1     Relevant Text Token Selection
+We propose a selection mechanism to localize visually irrel-           when pruning from 192 to 64 tokens, the pruned token
+evant text tokens to limit their negative effects on rating the        recycling significantly boosts the accuracy from 0.1 to 4.7
+significance of vision tokens. Here, we conduct experiments            on POPE. We argue that when the size of the deleted
+to analyze the effects of the mechanism in Figure 8. Under             pool grows, the amount of lost information increases. Our
+the same number of vision tokens (64), we have 3 settings              method effectively recycles the lost information and com-
+(using all tokens, only text tokens, and only text raters we           presses it into a few slots using the proposed clustering and
+select) on LLaVA-1.5 7B to judge vision token candidates.              reconstruction mechanisms.
+In TextVQA [58], by building upon the text-aware manner,
+our mechanism improves the baseline (all tokens) by 0.8%,              6.3        Improved Text-Visual Attention Patterns
+which validates that our extra selection is effective. Besides,
+we further outperform the vanilla text-aware method (only              To validate the effectiveness of the improved text–visual
+text tokens) by 2.7% on POPE [68]. The huge margin means               attention patterns in SparseVLM+, we conduct comprehen-
+POPE sparsification is quite sensitive to question prompts,            sive ablation studies, as shown in Table 11. This section
+and text guidance is necessary. In summary, text rater selec-          evaluates two components on LLaVA-1.5: attention gravity
+tion is general and improves performance across scenarios.             correction (AGC) and priority heads selection (PHS).
+                                                                           First, attention gravity correction provides the most
+                                                                       substantial improvements, yielding average gains of 0.9
+6.2     Recycling of Pruned Tokens                                     on GQA and 1.1 on SEED. Its benefits remain significant
+To validate the effectiveness of our token recycling strategy,         even under low-token settings (e.g., with 64 tokens, LLaVA
+we perform ablation experiments on LLaVA-1.5 7B. The                   equipped with it still improves by 1.1 on SEED). The vi-
+results are presented in Table 10. Across multiple sparsity            sualizations in Figure 4(a), particularly the two rightmost
+ratios (64, 96, 128, and 192), our algorithm achieves a sig-           columns, further corroborate its effectiveness.
+nificant average performance improvement of 0.8 and 2.6                    Next, priority heads selection also contributes positively,
+on TextVQA [58] and POPE [68], respectively. Notably, as               with average improvements of 0.4 on GQA and 0.3 on
+the number of pruned vision tokens increases, the benefit              SEED. Although its gains are modest in high-token regimes,
+provided by our recycling method also grows. For instance,             they become increasingly pronounced as the token budget
+
+                                                                  13
+Fig. 9. Efficiency of SparseVLM+ against other pruning methods across varying FLOPs, latency, and token lengths.
+
+
+                          TABLE 12                                    image understanding using a single NVIDIA A100-80GB
+Ablation study on Temporal Balance in SparseVLM+. Experiments         GPU. Compared with the baseline, SparseVLM+ reduces
+  are on LongVideo Bench and VideoMME on LLaVA-OneVision.
+                                                                      latency by 43.4% and FLOPs by 64.3%, while maintaining
+                                                                      98.8% of the original accuracy. To further validate the effi-
+                                 Ratio                                ciency benefits, we benchmark SparseVLM+ against other
+       Method                                          Avg.
+                       15%        20%       25%                       pruning approaches across varying FLOPs, latency, and
+                       on LongVideo Bench                             token lengths. As illustrated in Figure 9, SparseVLM+ de-
+      SparseVLM+       54.2       55.6      55.6       55.1           livers higher accuracy under the same efficiency constraints.
+      w/o balance      53.4       54.3      55.0       54.2           This gain partly stems from replacing the computationally
+                         on VideoMME
+                                                                      expensive rank operation with manually specified pruning
+                                                                      ratios and adopting a lightweight clustering strategy. In
+      SparseVLM+       55.8       57.1      57.8       56.9
+                                                                      addition, SparseVLM+ reduces cache memory consump-
+      w/o balance      54.1       56.6      57.5       56.1
+                                                                      tion by 67% compared with vanilla LLaVA (from 302.4
+                                                                      MB to 100.8 MB), while retaining 99.6% accuracy. Beyond
+decreases. For instance, at 96 tokens setting on GQA, prior-          image understanding, we also evaluate efficiency metrics on
+ity heads yield an increase of 0.8 points, serving as a strong        LLaVA-OneVision-7B for video understanding using eight
+complement to attention gravity correction.                           A100-80GB GPUs. The results provided in Table 9 further
+    Finally, the two modules operate at different granular-           confirm the efficiency advantages of our method.
+ities: token-level and head-level, and are orthogonal and
+mutually complementary. Their benefits do not interfere               6.6   Qualitative Visualization
+with each other; instead, they combine additively. This is            As shown in Figure 10, we visualize SparseVLM on various
+reflected in both GQA and SEED, where the joint improve-              VQA questions. From left to right, we visualize the results
+ment closely matches the sum of their individual gains.               after applying token pruning to different layers. As the
+                                                                      number of layers increases, more tokens are pruned, and the
+6.4   Temporal Balanced Sparsification                                Region of Interest (ROI) is gradually refined. The model sys-
+                                                                      tematically reduces less relevant image information while
+Table 12 presents the ablation study on the proposed                  retaining key tokens closely tied to the question. The visu-
+temporal-balance strategy in SparseVLM+. Across both                  alization reveals that SparseVLM, although it discards some
+LongVideo Bench and VideoMME, introducing temporal                    overall image details, effectively retains essential visual
+balance consistently improves performance under all spar-             tokens. These preserved tokens encapsulate the features
+sification ratios (15%, 20%, and 25%). On LongVideo Bench,            necessary for answering the question, focusing on more
+SparseVLM+ achieves an average score of 55.1, outperform-             relevant visual regions through their interaction with the
+ing its counterpart without temporal balance by 0.9 points.           question. As for SparseVLM+, it preserves the above ad-
+A similar trend is observed on VideoMME, where tempo-                 vantages while further mitigating the effect of the attention
+ral balance yields an average gain of 0.8 points. Besides,            sink. As illustrated by the third sparsification result in the
+the gains are clear under lower token budgets (e.g., 15%),            first case, where noisy tokens in the lower-left corner are
+where temporal redundancy is urgently reduced. These                  significantly reduced. In addition, the proposed attention
+results demonstrate that incorporating temporal diversity             gravity correction helps SparseVLM+ identify task-relevant
+effectively complements spatial relevance, leading to more            tokens at earlier pruning stages, as observed in the second
+robust token selection and enhanced overall performance.              sparsification result of the last example. These observations
+                                                                      further validate the effectiveness of our improvements.
+6.5   Efficiency Analysis
+SparseVLM+ affords substantial improvements in efficiency             7     C ONCLUSION
+and memory usage during inference. As shown in Table 1,               This paper introduces a text-aware, training-free token opti-
+we evaluate CUDA runtime and FLOPs on LLaVA-7B for                    mization approach called SparseVLM, which significantly
+
+                                                                 14
+      SparseVLM
+                                                                                                                                 What does the small
+                                                                                                                                 white text spell?
+
+                                                                                                                                   Copenhagen.
+
+      SparseVLM+
+
+
+
+
+      SparseVLM
+                                                                                                                                 What number is on
+                                                                                                                                 the player's jersey?
+
+                                                                                                                                   22.
+
+      SparseVLM+
+
+
+
+
+      SparseVLM
+                                                                                                                                  Is this denny’s?
+
+
+                                                                                                                                   Yes.
+
+      SparseVLM+
+
+
+
+Fig. 10. Visualization of vision-token sparsification in SparseVLM+, compared with the original version. From left to right, the retained vision
+tokens become progressively sparser, revealing how SparseVLM+ more selectively preserves informative regions. Best viewed in color.
+
+decreases the test-time computations of various VLMs.                              [3]  T. Brown, B. Mann, N. Ryder, M. Subbiah, J. D. Kaplan, P. Dhari-
+Unlike prior methods, SparseVLM optimizes VLMs with-                                    wal, A. Neelakantan, P. Shyam, G. Sastry, A. Askell et al., “Lan-
+                                                                                        guage models are few-shot learners,” Advances in Neural Informa-
+out introducing extra parameters or fine-tuning costs. We                               tion Processing Systems, 2020.
+achieve a more compact visual representation by employing                          [4] H. Touvron, T. Lavril, G. Izacard, X. Martinet, M.-A. Lachaux,
+the rank of attention matrices to determine pruning ratios                              T. Lacroix, B. Rozière, N. Goyal, E. Hambro, F. Azhar et al.,
+and by recycling the pruned tokens via the reconstruction                               “Llama: Open and efficient foundation language models,”
+                                                                                        arXiv:2302.13971, 2023.
+mechanism to reduce information loss. We extend Spar-
+                                                                                   [5] B. Peng, C. Li, P. He, M. Galley, and J. Gao, “Instruction tuning
+seVLM to a new variant, SparseVLM+, which introduces                                    with gpt-4,” arXiv:2304.03277, 2023.
+attention gravity correction and priority attention heads                          [6] Y. Zhang, T. Huang, C.-K. Fan, H. Dong, J. Li, J. Wang, K. Cheng,
+selection, further refining the alignment of the text-visual                            S. Zhang, H. Guo et al., “Unveiling the tapestry of consistency
+                                                                                        in large vision-language models,” Advances in Neural Information
+attention pattern. Besides, a temporal-balanced enhance-
+                                                                                        Processing Systems, 2024.
+ment strategy is designed to balance spatial relevance with                        [7] G. Team, R. Anil, S. Borgeaud, Y. Wu, J.-B. Alayrac, J. Yu, R. Soricut,
+temporal diversity, especially for video-level understanding                            J. Schalkwyk, A. M. Dai, A. Hauth et al., “Gemini: a family of
+tasks. Extensive experiments demonstrate that our Sparse-                               highly capable multimodal models,” arXiv:2312.11805, 2023.
+VLM+ can provide practical benefits for accelerating VLMs                          [8] J. Bai, S. Bai, S. Yang, S. Wang, S. Tan, P. Wang, J. Lin, C. Zhou, and
+                                                                                        J. Zhou, “Qwen-VL: A frontier large vision-language model with
+while maintaining high-fidelity performance, and make the                               versatile abilities,” arXiv:2308.12966, 2023.
+attention-based pruning method great again.                                        [9] Z. Chen, J. Wu, W. Wang, W. Su, G. Chen, S. Xing, M. Zhong,
+                                                                                        Q. Zhang, X. Zhu, L. Lu et al., “Internvl: Scaling up vision foun-
+                                                                                        dation models and aligning for generic visual-linguistic tasks,” in
+R EFERENCES                                                                             Proceedings of the IEEE Conference on Computer Vision and Pattern
+[1]   X. Ye, Y. Gan, X. Huang, Y. Ge, Y. Shan, and Y. Tang, “VoCo-                      Recognition, 2024.
+      LLaMA: Towards vision compression with large language mod-                   [10] Y. Li, Y. Zhang, C. Wang, Z. Zhong, Y. Chen, R. Chu, S. Liu, and
+      els,” in Proceedings of the IEEE Conference on Computer Vision and                J. Jia, “Mini-gemini: Mining the potential of multi-modality vision
+      Pattern Recognition, 2025.                                                        language models,” arXiv:2403.18814, 2024.
+[2]   A. Radford, J. Wu, R. Child, D. Luan, D. Amodei, I. Sutskever et al.,        [11] J. Li, D. Li, S. Savarese, and S. Hoi, “Blip-2: Bootstrapping
+      “Language models are unsupervised multitask learners,” OpenAI                     language-image pre-training with frozen image encoders and
+      blog, 2019.                                                                       large language models,” in International Conference on Machine
+
+                                                                              15
+     Learning, 2023.                                                                [34] Z. Wen, Y. Gao, S. Wang, J. Zhang, Q. Zhang, W. Li, C. He,
+[12] Z. Du, Y. Qian, X. Liu, M. Ding, J. Qiu, Z. Yang, and J. Tang, “Glm:                and L. Zhang, “Stop looking for important tokens in multimodal
+     General language model pretraining with autoregressive blank                        language models: Duplication matters more,” EMNLP, 2025.
+     infilling,” in Proceedings of the Annual Meeting of the Association for        [35] S. R. Alvar, G. Singh, M. Akbari, and Y. Zhang, “Divprune:
+     Computational Linguistics, 2022.                                                    Diversity-based visual token pruning for large multimodal mod-
+[13] H. Liu, C. Li, Y. Li, and Y. J. Lee, “Improved baselines with                       els,” in Proceedings of the Computer Vision and Pattern Recognition
+     visual instruction tuning,” in Proceedings of the IEEE Conference on                Conference, 2025.
+     Computer Vision and Pattern Recognition, 2024.                                 [36] A. Jeddi, N. Baghbanzadeh, E. Dolatabadi, and B. Taati,
+[14] D. Zhu, J. Chen, X. Shen, X. Li, and M. Elhoseiny, “Minigpt-4:                      “Similarity-aware token pruning: Your vlm but faster,” arXiv
+     Enhancing vision-language understanding with advanced large                         preprint arXiv:2503.11549, 2025.
+     language models,” in International Conference on Learning Represen-            [37] W. Huang, Z. Zhai, Y. Shen, S. Cao, F. Zhao, X. Xu, Z. Ye, Y. Hu,
+     tations, 2024.                                                                      and S. Lin, “Dynamic-llava: Efficient multimodal large language
+[15] B. Lin, Y. Ye, B. Zhu, J. Cui, M. Ning, P. Jin, and L. Yuan, “Video-                models via dynamic vision-language context sparsification,” arXiv
+     llava: Learning united visual representation by alignment before                    preprint arXiv:2412.00876, 2024.
+     projection,” in Proceedings of the Conference on Empirical Methods in          [38] T. Liu, L. Shi, R. Hong, Y. Hu, Q. Yin, and L. Zhang, “Multi-
+     Natural Language Processing, 2024.                                                  stage vision token dropping: Towards efficient multimodal large
+[16] H. Liu, C. Li, Q. Wu, and Y. J. Lee, “Visual instruction tuning,”                   language model,” arXiv preprint arXiv:2411.10803, 2024.
+     Advances in Neural Information Processing Systems, 2024.                       [39] Y. Han, X. Liu, Z. Zhang, P. Ding, D. Wang, H. Chen, Q. Yan,
+[17] D. Marr, Vision: A computational investigation into the human repre-                and S. Huang, “Filter, correlate, compress: Training-free token
+     sentation and processing of visual information. MIT press, 2010.                    reduction for mllm acceleration,” AAAI, 2025.
+[18] J.-B. Alayrac, J. Donahue, P. Luc, A. Miech, I. Barr, Y. Hasson,               [40] Y. Zhong, Z. Liu, Y. Li, and L. Wang, “Aim: Adaptive inference of
+     K. Lenc, A. Mensch, K. Millican, M. Reynolds et al., “Flamingo: a                   multi-modal llms via token merging and pruning,” in Proceedings
+     visual language model for few-shot learning,” Advances in Neural                    of the IEEE/CVF International Conference on Computer Vision, 2025.
+     Information Processing Systems, 2022.                                          [41] Q. Zhang, M. Liu, L. Li, M. Lu, Y. Zhang, J. Pan, Q. She,
+[19] Y. Li, C. Wang, and J. Jia, “LLaMA-VID: An image is worth                           and S. Zhang, “Beyond attention or similarity: Maximizing con-
+     2 tokens in large language models,” in Proceedings of the IEEE                      ditional diversity for token pruning in mllms,” arXiv preprint
+     Conference on Computer Vision and Pattern Recognition, 2024.                        arXiv:2506.10967, 2025.
+[20] W. Dai, J. Li, D. Li, A. Tiong, J. Zhao, W. Wang, B. Li, P. Fung, and          [42] Z. Wen, Y. Gao, W. Li, C. He, and L. Zhang, “Token pruning
+     S. Hoi, “InstructBLIP: Towards general-purpose vision-language                      in multimodal large language models: Are we solving the right
+     models with instruction tuning,” Advances in Neural Information                     problem?” in Findings of the association for computational linguistics:
+     Processing Systems, 2023.                                                           ACL 2025, 2025.
+[21] J. Cha, W. Kang, J. Mun, and B. Roh, “Honeybee: Locality-                      [43] A. Vaswani, N. Shazeer, N. Parmar, J. Uszkoreit, L. Jones, A. N.
+     enhanced projector for multimodal llm,” in Proceedings of the IEEE                  Gomez, L. Kaiser, and I. Polosukhin, “Attention is all you need,”
+     Conference on Computer Vision and Pattern Recognition, 2024.                        in Advances in Neural Information Processing Systems, 2017.
+[22] L. Chen, H. Zhao, T. Liu, S. Bai, J. Lin, C. Zhou, and B. Chang, “An           [44] T. Dao, D. Fu, S. Ermon, A. Rudra, and C. Ré, “FlashAttention: Fast
+     image is worth 1/2 tokens after layer 2: Plug-and-play inference                    and memory-efficient exact attention with io-awareness,” Advances
+     acceleration for large vision-language models,” in Proceedings of                   in Neural Information Processing Systems, 2022.
+     the European Conference on Computer Vision, 2024.                              [45] A. Rodriguez, “Clustering by fast search and find of density
+[23] Y. Shang, M. Cai, B. Xu, Y. J. Lee, and Y. Yan, “Llava-prumerge:                    peaks,” Science, 2014.
+     Adaptive token reduction for efficient large multimodal models,”               [46] J. Su, M. Ahmed, Y. Lu, S. Pan, W. Bo, and Y. Liu, “Roformer:
+     arXiv preprint arXiv:2403.15388, 2024.                                              Enhanced transformer with rotary position embedding,” Neuro-
+[24] M. Cai, J. Yang, J. Gao, and Y. J. Lee, “Matryoshka multimodal                      computing, 2024.
+     models,” in International Conference on Learning Representations,              [47] F. Ma, X. Jin, H. Wang, Y. Xian, J. Feng, and Y. Yang, “Vista-
+     2025.                                                                               llama: Reducing hallucination in video language models via equal
+[25] S. Bai, K. Chen, X. Liu, J. Wang, W. Ge, S. Song, K. Dang, P. Wang,                 distance to visual tokens,” in Proceedings of the IEEE Conference on
+     S. Wang, J. Tang et al., “Qwen2. 5-vl technical report,” arXiv                      Computer Vision and Pattern Recognition, 2024.
+     preprint arXiv:2502.13923, 2025.                                               [48] T. Darcet, M. Oquab, J. Mairal, and P. Bojanowski, “Vision trans-
+[26] B. Li, Y. Zhang, D. Guo, R. Zhang, F. Li, H. Zhang, K. Zhang,                       formers need registers,” in International Conference on Learning
+     P. Zhang, Y. Li, Z. Liu et al., “Llava-onevision: Easy visual task                  Representations, 2024.
+     transfer,” Transactions on Machine Learning Research, 2025.                    [49] G. Xiao, Y. Tian, B. Chen, S. Han, and M. Lewis, “Efficient
+[27] Y. Zhang, C.-K. Fan, J. Ma, W. Zheng, T. Huang, K. Cheng, D. Gu-                    streaming language models with attention sinks,” arXiv preprint
+     dovskiy, T. Okuno, Y. Nakata, K. Keutzer et al., “Sparsevlm: Visual                 arXiv:2309.17453, 2023.
+     token sparsification for efficient vision-language model inference,”           [50] Y. Fu, Z. Cai, A. Asi, W. Xiong, Y. Dong, and W. Xiao, “Not all
+     International conference on machine learning, 2024.                                 heads matter: A head-level kv cache compression method with in-
+[28] D. Kondratyuk, L. Yu, X. Gu, J. Lezama, J. Huang, R. Hornung,                       tegrated retrieval and reasoning,” arXiv preprint arXiv:2410.19258,
+     H. Adam, H. Akbari, Y. Alon, V. Birodkar et al., “Videopoet: A large                2024.
+     language model for zero-shot video generation,” in International               [51] S. Kang, J. Kim, J. Kim, and S. J. Hwang, “See what you are told:
+     Conference on Machine Learning, 2024.                                               Visual attention sink in large multimodal models,” in International
+[29] S. Yang, Y. Chen, Z. Tian, C. Wang, J. Li, B. Yu, and J. Jia,                       Conference on Learning Representations, 2025.
+     “Visionzip: Longer is better but not necessary in vision language              [52] ——, “Your large vision-language model only needs a few atten-
+     models,” in Proceedings of the Computer Vision and Pattern Recogni-                 tion heads for visual grounding,” in Proceedings of the Computer
+     tion Conference, 2025.                                                              Vision and Pattern Recognition Conference, 2025.
+[30] Q. Zhang, A. Cheng, M. Lu, R. Zhang, Z. Zhuo, J. Cao, S. Guo,                  [53] L. Wang, Y. Zhang, and J. Feng, “On the euclidean distance of im-
+     Q. She, and S. Zhang, “Beyond text-visual attention: Exploiting                     ages,” IEEE transactions on pattern analysis and machine intelligence,
+     visual cues for effective token pruning in vlms,” arXiv preprint                    2005.
+     arXiv:2412.01818, 2024.                                                        [54] Y. Goyal, T. Khot, D. Summers-Stay, D. Batra, and D. Parikh, “Mak-
+[31] B. Sun, J. Zhao, X. Wei, and Q. Hou, “Llava-scissor: Token com-                     ing the v in vqa matter: Elevating the role of image understanding
+     pression with semantic connected components for video llms,”                        in visual question answering,” in Proceedings of the IEEE Conference
+     arXiv preprint arXiv:2506.21862, 2025.                                              on Computer Vision and Pattern Recognition, 2017.
+[32] L. Xing, Q. Huang, X. Dong, J. Lu, P. Zhang, Y. Zang, Y. Cao,                  [55] D. A. Hudson and C. D. Manning, “GQA: A new dataset for real-
+     C. He, J. Wang, F. Wu et al., “Pyramiddrop: Accelerating your                       world visual reasoning and compositional question answering,”
+     large vision-language models via pyramid visual redundancy                          in Proceedings of the IEEE Conference on Computer Vision and Pattern
+     reduction,” in Proceedings of the IEEE Conference on Computer Vision                Recognition, 2019.
+     and Pattern Recognition, 2025.                                                 [56] P. Lu, S. Mishra, T. Xia, L. Qiu, K.-W. Chang, S.-C. Zhu, O. Tafjord,
+[33] X. Ye, Y. Gan, Y. Ge, X.-P. Zhang, and Y. Tang, “Atp-llava: Adaptive                P. Clark, and A. Kalyan, “Learn to explain: Multimodal reasoning
+     token pruning for large vision language models,” in Proceedings of                  via thought chains for science question answering,” Advances in
+     the Computer Vision and Pattern Recognition Conference, 2025.                       Neural Information Processing Systems, 2022.
+
+                                                                               16
+[57] X. Yue, Y. Ni, K. Zhang, T. Zheng, R. Liu, G. Zhang, S. Stevens,              [78] D. Xu, Z. Zhao, J. Xiao, F. Wu, H. Zhang, X. He, and Y. Zhuang,
+     D. Jiang, W. Ren, Y. Sun et al., “Mmmu: A massive multi-discipline                 “Video question answering via gradually refined attention over
+     multimodal understanding and reasoning benchmark for expert                        appearance and motion,” in Proceedings of the ACM international
+     agi,” in Proceedings of the IEEE/CVF Conference on Computer Vision                 conference on Multimedia, 2017.
+     and Pattern Recognition, 2024, pp. 9556–9567.                                 [79] Z. Yu, D. Xu, J. Yu, T. Yu, Z. Zhao, Y. Zhuang, and D. Tao,
+[58] A. Singh, V. Natarjan, M. Shah, Y. Jiang, X. Chen, D. Parikh, and                  “Activitynet-qa: A dataset for understanding complex web videos
+     M. Rohrbach, “Towards VQA models that can read,” in Proceedings                    via question answering,” in AAAI, 2019.
+     of the IEEE Conference on Computer Vision and Pattern Recognition,            [80] Y. Liu, S. Li, Y. Liu, Y. Wang, S. Ren, L. Li, S. Chen, X. Sun, and
+     2019.                                                                              L. Hou, “Tempcompass: Do video llms really understand videos?”
+[59] A. Kembhavi, M. Salvato, E. Kolve, M. Seo, H. Hajishirzi, and                      in Findings of the Association for Computational Linguistics ACL 2024,
+     A. Farhadi, “A diagram is worth a dozen images,” in European                       2024.
+     conference on computer vision. Springer, 2016.                                [81] H. Wu, D. Li, B. Chen, and J. Li, “Longvideobench: A benchmark
+[60] A. Masry, X. L. Do, J. Q. Tan, S. Joty, and E. Hoque, “Chartqa: A                  for long-context interleaved video-language understanding,” Ad-
+     benchmark for question answering about charts with visual and                      vances in Neural Information Processing Systems, 2024.
+     logical reasoning,” in Findings of the association for computational          [82] J. Zhou, Y. Shu, B. Zhao, B. Wu, Z. Liang, S. Xiao, M. Qin, X. Yang,
+     linguistics: ACL 2022, 2022.                                                       Y. Xiong, B. Zhang et al., “Mlvu: Benchmarking multi-task long
+[61] C. Fu, P. Chen, Y. Shen, Y. Qin, M. Zhang, X. Lin, J. Yang, X. Zheng,              video understanding,” in Proceedings of the Computer Vision and
+     K. Li, X. Sun et al., “MME: A comprehensive evaluation benchmark                   Pattern Recognition Conference, 2025.
+     for multimodal large language models,” arXiv:2306.13394, 2023.                [83] C. Fu, Y. Dai, Y. Luo, L. Li, S. Ren, R. Zhang, Z. Wang, C. Zhou,
+[62] B. Li, Y. Ge, Y. Ge, G. Wang, R. Wang, R. Zhang, and Y. Shan,                      Y. Shen, M. Zhang et al., “Video-mme: The first-ever comprehen-
+     “Seed-bench: Benchmarking multimodal large language models,”                       sive evaluation benchmark of multi-modal llms in video analysis,”
+     in Proceedings of the IEEE Conference on Computer Vision and Pattern               in Proceedings of the Computer Vision and Pattern Recognition Confer-
+     Recognition, 2024.                                                                 ence, 2025.
+[63] Y. Liu, H. Duan, Y. Zhang, B. Li, S. Zhang, W. Zhao, Y. Yuan,                 [84] M. Maaz, H. Rasheed, S. Khan, and F. Khan, “Video-chatgpt: To-
+     J. Wang, C. He, Z. Liu et al., “Mmbench: Is your multi-modal model                 wards detailed video understanding via large vision and language
+     an all-around player?” in Proceedings of the European Conference on                models,” in Proceedings of the Annual Meeting of the Association for
+     Computer Vision, 2024.                                                             Computational Linguistics, 2024.
+[64] L. Chen, J. Li, X. Dong, P. Zhang, Y. Zang, Z. Chen, H. Duan,                 [85] K. Zhang, B. Li, P. Zhang, F. Pu, J. A. Cahyono, K. Hu, S. Liu,
+     J. Wang, Y. Qiao, D. Lin et al., “Are we on the right way for                      Y. Zhang, J. Yang, C. Li et al., “Lmms-eval: Reality check on
+     evaluating large vision-language models?” Advances in Neural                       the evaluation of large multimodal models,” in Findings of the
+     Information Processing Systems, 2024.                                              Association for Computational Linguistics: NAACL 2025, 2025.
+[65] S. Tong, Z. Liu, Y. Zhai, Y. Ma, Y. LeCun, and S. Xie, “Eyes wide             [86] T. Fu, T. Liu, Q. Han, G. Dai, S. Yan, H. Yang, X. Ning, and Y. Wang,
+     shut? exploring the visual shortcomings of multimodal llms,”                       “Framefusion: Combining similarity and importance for video
+     in Proceedings of the IEEE/CVF Conference on Computer Vision and                   token reduction on large vision language models,” in Proceedings
+     Pattern Recognition, 2024, pp. 9568–9578.                                          of the IEEE/CVF International Conference on Computer Vision, 2025.
+[66] P. Lu, H. Bansal, T. Xia, J. Liu, C. Li, H. Hajishirzi, H. Cheng,             [87] Y. Zhang, T. Huang, J. Liu, T. Jiang, K. Cheng, and S. Zhang,
+     K.-W. Chang, M. Galley, and J. Gao, “Mathvista: Evaluating math-                   “Freekd: Knowledge distillation via semantic frequency prompt,”
+     ematical reasoning of foundation models in visual contexts,” arXiv                 in Proceedings of the IEEE/CVF Conference on Computer Vision and
+     preprint arXiv:2310.02255, 2023.                                                   Pattern Recognition, 2024.
+                                                                                   [88] Y. Zhang, W. Chen, Y. Lu, T. Huang, X. Sun, and J. Cao, “Avatar
+[67] xAI Organization, “Realworldqa,” https://huggingface.co/
+                                                                                        knowledge distillation: self-ensemble teacher paradigm with un-
+     datasets/xai-org/RealworldQA, 2024, dataset available on
+                                                                                        certainty,” in Proceedings of the 31st ACM international conference on
+     Hugging Face.
+                                                                                        multimedia, 2023.
+[68] Y. Li, Y. Du, K. Zhou, J. Wang, W. X. Zhao, and J.-R. Wen,
+                                                                                   [89] Y. Zhang, C.-K. Fan, T. Huang, M. Lu, S. Yu, J. Pan, K. Cheng,
+     “Evaluating object hallucination in large vision-language models,”
+                                                                                        Q. She, and S. Zhang, “Autov: Learning to retrieve visual prompt
+     in Proceedings of the Conference on Empirical Methods in Natural
+                                                                                        for large vision-language models,” arXiv preprint arXiv:2506.16112,
+     Language Processing, 2023.
+                                                                                        2025.
+[69] C. Ge, S. Cheng, Z. Wang, J. Yuan, Y. Gao, J. Song, S. Song,                  [90] Y. Zhang, M. Lu, J. Pan, T. Huang, K. Cheng, Q. She, and S. Zhang,
+     G. Huang, and B. Zheng, “Convllava: Hierarchical backbones                         “Chainv: Atomic visual hints make multimodal reasoning shorter
+     as visual encoder for large multimodal models,” arXiv preprint                     and better,” arXiv preprint arXiv:2511.17106, 2025.
+     arXiv:2405.15738, 2024.                                                       [91] G. W. Stewart, “On the early history of the singular value decom-
+[70] P. Tong, E. Brown, P. Wu, S. Woo, A. J. V. IYER, S. C. Akula, S. Yang,             position,” SIAM review, 1993.
+     J. Yang, M. Middepogu, Z. Wang et al., “Cambrian-1: A fully open,
+     vision-centric exploration of multimodal llms,” Advances in Neural
+     Information Processing Systems, 2024.
+[71] D. Bolya, C.-Y. Fu, X. Dai, P. Zhang, C. Feichtenhofer, and J. Hoff-
+     man, “Token merging: Your vit but faster,” in International Confer-
+     ence on Learning Representations, 2023.
+[72] H. Liu and et al., “Llava-v1.6-34b,” https://huggingface.co/
+     liuhaotian/llava-v1.6-34b, 2023, accessed: 2025-11-26.
+[73] X. Zhai, B. Mustafa, A. Kolesnikov, and L. Beyer, “Sigmoid loss
+     for language image pre-training,” in Proceedings of the IEEE/CVF
+     international conference on computer vision, 2023.
+[74] A. Radford, J. W. Kim, C. Hallacy, A. Ramesh, G. Goh, S. Agar-
+     wal, G. Sastry, A. Askell, P. Mishkin, J. Clark et al., “Learning
+     transferable visual models from natural language supervision,”
+     in International conference on machine learning, 2021.
+[75] M. Oquab, T. Darcet, T. Moutakanni, H. V. Vo, M. Szafraniec,
+     V. Khalidov, P. Fernandez, D. HAZIZA, F. Massa, A. El-Nouby
+     et al., “Dinov2: Learning robust visual features without supervi-
+     sion,” Transactions on Machine Learning Research, 2024.
+[76] Z. Liu, H. Mao, C.-Y. Wu, C. Feichtenhofer, T. Darrell, and S. Xie,
+     “A convnet for the 2020s,” in Proceedings of the IEEE Conference on
+     Computer Vision and Pattern Recognition, 2022.
+[77] Y. Jang, Y. Song, Y. Yu, Y. Kim, and G. Kim, “Tgif-qa: Toward
+     spatio-temporal reasoning in visual question answering,” in Pro-
+     ceedings of the IEEE Conference on Computer Vision and Pattern
+     Recognition, 2017.
+
+                                                                              17
+                             Visual Redundancy Challenges in VLMs                                                            Our Method
+
+
+
+
+                                                                                                                              Down sampled
+                                                                                                                                     Image
+                                                                                                                Stage 1 Pruning
+
+
+
+                        Original Image
+
+                                                     Q: What is written on the top of                                                           30%
+                                                     the yellow sticker on the fridge?                          Stage 2 Pruning
+
+                                                     Output: Warning.
+                   Down sampled
+                          Image                                          written on the top
+                                                                             yellow sticker                                                     10%
+        Token Number: 1166 to 576                                                                               Stage 3 Pruning
+          Efficiency: ～50%                                                         fridge
+
+        Entropy: 7.44 to 6.13
+          Information: ～15%
+                                                                       <<
+        Trade‐off Acceptable                               38%                        88%                                                        2%
+      Text Unrelated Tasks (e.g., Classification)         Text Related Tasks (e.g., VQA)                            Prune Redundancy Progressively
+
+
+Fig. 11. Analysis of visual redundancy in different vision tasks.
+
+
+A PPENDIX                                                                        selection to identify the visual tokens to retain. Tokens that
+                                                                                 are excluded during this process are converted into masks,
+A. T HE R EDUNDANCY OF V ISUAL TOKENS IN VLM S                                   which are then applied to the hidden states produced by the
+In non-textual tasks like classification or segmentation,                        first FlashAttention pass to complete the pruning operation.
+downsampling is commonly employed to decrease visual                             This method enables efficient integration of pruning with
+redundancy and enhance model training efficiency [87], [88].                     FlashAttention while preserving compatibility and compu-
+Figure 11 illustrates this process, showing the reduction                        tational efficiency. The specific principles and calculation of
+of tokens from 1166 to 576 in a downsampled image, re-                           SparseVLM FlashAttention are as follows:
+sulting in a 50% efficiency boost but a 15% information                             1)      Attention Score Calculation. For each block B ,
+loss (entropy decreased from 7.44 to 6.13). This trade-off                                  compute the scaled dot-product attention scores as
+is acceptable for such tasks. Conversely, for text-related
+                                                                                                                          T
+tasks like visual question answering (VQA), which involve                                                          QB KB
+                                                                                                              SB =   √      ,
+text and vision modalities [89], [90], a distinct approach is                                                          dk
+needed. Highlighting the most information-dense text (88%                                   where SB is the attention score matrix computed
+of total text) alongside the region pertinent to the query                                  within the block.
+in the image (38% of total image), we observe that image                            2)      Block-wise Softmax. To ensure numerical stability,
+information is typically sparser than textual data. Hence,                                  the Softmax is computed using the log-sum-exp
+our SparseVLM method prunes visual token redundancy,                                        trick as
+maintaining crucial information for task accuracy.
+                                                                                              a)   Subtract the maximum value for numerical
+                                                                                                   stability:
+B. C OMPATIBILITY WITH F LASH ATTENTION                                                                   ′
+                                                                                                         SB = SB − max(SB , axis = 1)
+To ensure compatibility between SparseVLM and FlashAt-
+                                                                                              b)   Normalize:
+tention [44] when extracting the matrix A or P , we de-
+                                                                                                                                  ′
+vise the dual-flash attention operation to directly obtain                                                                 exp(SB   )
+                                                                                                           PB = P             ′
+the average attention scores relative to the text raters.                                                               exp(SB , axis = 1)
+This operation is lightweight and enjoys the efficiency of                          3)      Special V Matrix. In order to return the mean value
+FlashAttention. Specifically, the first forward pass operates                               of the attention scores for the selected text raters
+identically to the original FlashAttention, generating the                                  directly with the FlashAttention, we need to design
+necessary hidden states. In the second forward pass, we                                     a special V matrix.
+introduce a specially designed V matrix. In this matrix, for                                               
+the rows corresponding to the text raters we wish to analyze,                                              1/n, if i ∈ {i1 , i2 , . . . , ik },
+                                                                                                           
+we set the values to the reciprocal of the number of text                                           Vij =
+raters. This configuration allows the inner product between                                                
+                                                                                                             0,    otherwise.
+                                                                                                           
+the attention map and the V matrix to return the mean value
+of the attention scores for the selected text raters directly in                            Here, V is an n × d matrix, n is the total number of
+FlashAttention. With the mean value, we perform a top-k                                     rows in the matrix, i is the row index, 1 ≤ i ≤ n,
+
+                                                                            18
+        s = {i | ri ≥ m}, i ∈ {1, 2, . . . , Lt } define the text        simplified to the matrix multiplication between Hv and Hq .
+        raters which we selected in Section 3.2.                         The result has a shape of Lv × Lt , where each element
+   4)   Incremental Accumulation. Rather than storing P                  undergoes D multiplications and additions. Therefore, the
+        explicitly, the result is directly accumulated into the          FLOP count can be expressed as Lt × Lv × 2D.
+        output using:                                                        Sparsification Level Adaptation. The rank of a matrix
+                                                                         is typically computed using singular value decomposition
+                            OB = PB · VB                                 (SVD) [91]. With the selected appropriate threshold, the
+                                                                         number of above the threshold singular values determines
+        The final result is obtained by concatenating all                the rank of the matrix. The FLOPs involved in this process
+        blocks:                                                          can be approximated as Lt × Lv × min(Lt , Lv ).
+                                                                             Token Aggregation. At this stage, the first part is to
+                   O = Concat(O1 , O2 , . . . , OB )                     perform a nearest neighbor search for each element in the
+   5)   Streaming Softmax. When combining multiple                       matrix. With the Lr × D matrix, this task can be simplified
+        blocks, an incremental softmax computation ensures               to calculate the distances between Lr elements, resulting in
+        that normalization is maintained across the entire               a total of Lr ×(Lr −1)/2 distance calculations. Each distance
+        sequence:                                                        computation requires sequentially executing subtraction,
+                                                                         squaring, addition, and square root operations on D ele-
+                                                                         ments. Consequently, the number of FLOPs in the nearest
+                                           X
+                 Softmax(S) = exp(S)/           exp(S)
+                                                                         neighbor search is Lr ×(Lr −1)/2×4D = Lr ×(Lr −1)×2D.
+        This avoids global dependencies and enables effi-                    The second part is density calculation. Since the oper-
+        cient block-wise computation.                                    ations of averaging and applying the exponential function
+   6)   Top-k Selection for Visual Tokens. The top-k selec-              are implemented by the official PyTorch, this part can be
+        tion can be expressed as:                                        simplified by the matrix squaring. Therefore, the FLOPs for
+                                                                         this part are Lr × Lr × 2D.
+                Ok = {xi ∈ Ov | rank(xi , Ov ) ≤ k},                         The third part is distance indicator calculation. The com-
+                                                                         putation can be approximately simplified to compute ρi ×δi .
+                                                                         Therefore, the FLOPs for this part can be approximated as
+          Ov = { yj ∈ mean(O) | visual tokens start ≤ j                  Lr × Lr × 2D.
+                                 ≤ visual tokens end }.                      The last part is clustering. In this part, we need to select
+                                                                         C tokens with the highest scores from a total of Lr tokens to
+        where O = Concat(O1 , O2 , . . . , OB ) is the output            serve as cluster centers, and the FLOPs can be approximated
+        array of the second FlashAttention, Ov is the visual             as L.
+        tokens part of O , rank(xi , Ov ) represents the posi-               In summary, the total FLOPs for this stage are given by
+        tion of xi in Ov when sorted in descending order.
+        The corresponding indices of the top-k elements are:                 FLOPs = Lr (Lr − 1) 2D +                    Lr Lr 2D
+                                                                                     |     {z      }                     | {z }
+                                                                                        Nearest Neighbors Search     Density Calculation
+                         Ik = {i | xi ∈ Ok }.                                           +           Lr Lr 2D                 +           L
+                                                                                                    | {z }                              |{z}
+   7)   Summary of SparseVLM with FlashAttention us-                                        Distance Indicator Calculation       Select Cluster Center
+        ing Top-k Selection. The complete process of Spar-                           = Lr (3Lr − 1) 2D + L.
+        seVLM FlashAttention can be summarized as
+                                                                             Token Reconstruction. Token reconstruction involves
+                                                                         performing a weighted sum for each group, excluding the
+         Ik ={ i | xi ∈ { yj ∈ Ov | rank(yj , mean(Concat(               cluster center. Thus, there are Lr −C elements to sum where
+                                   T            
+             [               Q B KB                                      each one has 1 × D dimensions. Consequently, the number
+                 Softmax      √       − max(SB ) · VB ))
+                                 dk                                      of FLOPs for this operation is D × (Lr − C).
+              B
+              [visual tokens start : visual tokens end])) }}.
+        Here, each block B is processed independently, and
+                                                                         D. DATASET
+        the results are combined using incremental normal-               We conducted experiments on several widely used visual
+        ization.                                                         understanding benchmarks.
+                                                                             VQAv2. [54] The VQAv2 benchmark evaluates the
+                                                                         model’s visual perception capabilities through open-ended
+C. C OMPUTING B UDGET D ETAILED E STIMATION                              questions. It consists of 265,016 images, covering a wide va-
+Estimation of Visual Token Significance. In this stage,                  riety of real-world scenes, providing rich visual contexts for
+only the equation 3 averaging process requires computation.              the questions. For each question, there are 10 ground truth
+Each visual token undergoes Lt − 1 additions and one                     answers provided by human annotators, which allows for
+division. With Lv visual tokens in total, the number of                  a comprehensive evaluation of the performance of different
+FLOPs for this stage is (Lt − 1 + 1) × Lv = Lt × Lv .                    models in answering the questions accurately.
+    Relevant Text Selection. In this process, given that                     GQA. [55] The GQA is composed of three parts: scene
+official PyTorch implementation for Softmax and Averaging                graphs, questions, and images. The image part contains
+operations, the FLOPs for equation 6 can be approximately                images, as well as the spatial features of images and the
+
+                                                                    19
+features of all objects in images. The questions in GQA are              video-based tasks for temporal comprehension, offering a
+designed to test the understanding of visual scenes and the              comprehensive evaluation of multimodal models.
+ability to reason about different aspects of an image.                       MMBench. [63] The MMBench benchmark comprehen-
+    SQA. [56] The SQA benchmark covers a rich diversity of               sively evaluates the model’s overall performance across
+domains, including natural science, language science, and                multiple dimensions. It includes three levels of ability di-
+social science. Within each subject, questions are categorized           mensions. The first level (L-1) consists of two main abilities,
+first by the topic, then by the category, and finally by the             perception and reasoning. The second level (L-2) expands
+skill. This hierarchical categorization results in 26 topics, 127        based on the first level, including six sub-abilities. The third
+categories, and 379 skills, providing a comprehensive and                level (L-3) further refines the second level, encompassing
+diverse range of scientific questions. It provides a compre-             20 specific ability dimensions. This hierarchical structure
+hensive evaluation of a model’s capabilities in multimodal               enables a granular and comprehensive evaluation of the
+understanding, multi-step reasoning, and interpretability.               model’s various capabilities.
+    MMMU. [57] The MMMU benchmark contains 11.5K                             MMStar. [64] The MMStar benchmark evaluates expert-
+expert-level multimodal questions sourced from college                   level multimodal reasoning across 30 subjects and 6 major
+exams and textbooks, spanning 6 disciplines, 30 subjects,                disciplines, featuring 11.5K college-level problems paired
+and 183 subfields. It features 30 heterogeneous image types              with highly heterogeneous image types such as charts, dia-
+- including diagrams, tables, charts, medical scans, and                 grams, maps, and tables. Nearly all questions contain visual
+sheet music—and interleaved text–image inputs that require               inputs, requiring models to integrate perception, domain-
+both advanced perception and domain-specific reasoning.                  specific knowledge, and deliberate reasoning. It provides a
+Designed to evaluate multimodal models toward Expert                     rigorous testbed for assessing advanced multimodal under-
+AGI, MMMU provides a rigorous assessment of knowledge-                   standing beyond basic visual recognition.
+intensive understanding across diverse academic domains.                     MMVP. [65] The MMVP benchmark evaluates multi-
+                                                                         modal LLMs on fine-grained visual grounding using 150
+    TextVQA. [58] The TextVQA benchmark focuses on
+                                                                         CLIP-blind image pairs and 300 straightforward VQA ques-
+the comprehensive integration of diverse text information
+                                                                         tions. These pairs are constructed from images that CLIP
+within images. It meticulously evaluates the model’s text
+                                                                         encodes similarly despite clear visual differences, exposing
+understanding and reasoning abilities through a series of
+                                                                         systematic failures in recognizing basic patterns such as ori-
+visual question-answering tasks with rich textual informa-
+                                                                         entation, counting, viewpoint, and feature presence. MMVP
+tion. Models need to not only understand the visual content
+                                                                         provides a rigorous assessment of models’ ability to capture
+of the images but also be able to read and reason about the
+                                                                         subtle visual details beyond high-level semantics.
+text within the images to answer the questions accurately.
+                                                                             MathVista. [66] The MathVista benchmark unifies 6,141
+    AI2D. [59] The AI2D benchmark consists of over
+                                                                         problems from 31 datasets to evaluate mathematical reason-
+5,000 grade school science diagrams, annotated with more
+                                                                         ing in diverse visual contexts, including diagrams, plots,
+than 150,000 structured labels and ground-truth syntactic
+                                                                         tables, scientific figures, and natural images. Covering seven
+parses. It also includes over 15,000 multiple-choice ques-
+                                                                         reasoning types across five task formats, it also introduces
+tions aligned with the diagrams, enabling research on visual
+                                                                         three new subsets—IQTest, FunctionQA, and PaperQA—to
+reasoning and diagram understanding in scientific contexts.
+                                                                         target pattern reasoning, functional plots, and scientific fig-
+    ChartQA. [60] The ChartQA benchmark is designed for                  ures. MathVista provides a comprehensive benchmark for
+question answering over charts, focusing on complex rea-                 assessing models’ ability to integrate fine-grained visual
+soning that involves both visual interpretation and logical              understanding with rigorous mathematical reasoning.
+or arithmetic operations. It includes 9.6K human-written                     RealWorldQA. [67] The RealWorldQA benchmark is
+questions and 23.1K questions generated from chart sum-                  a benchmark designed for real-world understanding. The
+maries. Unlike prior template-based benchmarks, ChartQA                  dataset consists of anonymized images taken from vehicles,
+challenges models to perform multi-step reasoning using                  in addition to other real-world images. The initial release
+both the visual content and data tables of charts, highlight-            of the RealWorldQA consists of over 700 images, with a
+ing the need for advanced multimodal understanding.                      question and easily verifiable answer for each image.
+    MME. [61] The MME benchmark is also a compre-                            POPE. [68] The POPE benchmark is primarily used to
+hensive benchmark meticulously designed to thoroughly                    evaluate the degree of Object Hallucination in models. It re-
+evaluate various aspects of a model’s performance. It con-               formulates hallucination evaluation by requiring the model
+sists of 14 subtasks that specifically aim to evaluate both              to answer a series of specific binary questions regarding the
+the model’s perceptual and cognitive abilities. By utilizing             presence of objects in images. Accuracy, Recall, Precision,
+manually constructed instruction-answer pairs and concise                and F1 Score are effectively employed as reliable evaluation
+instruction design, it effectively mitigates issues such as data         metrics to precisely measure the model’s hallucination level
+leakage and unfair evaluation of model performance.                      under three different sampling strategies.
+    SEED-Bench. [62] The SEED-Bench benchmark provides                       TGIF-QA. [77] The TGIF-QA benchmark is an extension
+19K human-annotated multiple-choice questions spanning                   of the image question answering (ImageQA) task to the
+12 dimensions, with a focus on fine-grained image under-                 video domain, aiming to promote the development of video
+standing such as instance identity, spatial relations, and vi-           question answering techniques. It contains 165,000 question
+sual reasoning. It is constructed through a rigorous pipeline            answer pairs in total and requires the model to comprehend
+combining multimodal extraction, LLM-generated candi-                    the details of GIF videos. Specifically, it introduces three new
+dates, and human verification. SEED-Bench also includes                  tasks for VideoQA (repetition count, repeating action, and
+
+                                                                    20
+state transition), which require spatio-temporal reasoning           multimodal large language models in video understanding.
+from videos, and frame QA tasks that can be answered from            It includes 900 videos totaling 256 hours, covering 6 primary
+one of the frames.                                                   domains and 30 subfields. This benchmark supports diverse
+    MSVD-QA. [78] The MSVD-QA benchmark is based on                  temporal lengths (from 11 seconds to 1 hour) and integrates
+the existing Microsoft Research Video Description (MSVD)             multiple modalities such as video frames, subtitles, and
+dataset and contains 1970 video clips and approximately              audio. With 2,700 expert-annotated question-answer pairs,
+50.5K QA pairs. The questions and answers are diverse in             Video-MME provides a high-quality, fine-grained assess-
+nature, covering a wide range of topics and aspects related          ment of MLLMs’ ability to reason over complex sequential
+to the video content. Due to its relatively large data size          and multimodal information.
+and the diversity of questions, it is widely used for video
+question answering tasks and video caption tasks. The tasks
+                                                                     E. I MPLEMENTATION D ETAILS
+formed in it are open-ended questions, consisting of five
+types of questions: what, who, how, when, and where.                 All image understanding experiments were conducted on
+    MSRVTT-QA. [78] The MSRVTT-QA benchmark con-                     a single NVIDIA A100-80G GPU, while video under-
+sists of 10K video clips and 243k question answer pairs.             standing experiments used eight GPUs. The implemen-
+One of the main challenges addressed by the MSRVTT-                  tation is carried out in Python 3.10, utilizing PyTorch
+QA benchmark is the complexity of understanding and                  2.1.2, CUDA 11.8, and transformers 4.31.0. The infer-
+reasoning about video content. Videos contain both visual            ence follows the evaluation settings established by Spar-
+and temporal information, and models need to be able to              seVLM [27]. To ensure a fair evaluation and benchmark-
+effectively process and integrate these aspects to answer the        ing consistency, we adhere to the inference settings rec-
+questions accurately. The tasks formed in it also consist of         ommended in the original GitHub repositories for each
+five types of questions, similar to the MSVD-QA benchmark.           model: LLaVA-1.5-7B/13B, LLaVA-1.6-34B1 , Mini-Gemini-
+    ActivityNet-QA [79] The ActivityNet-QA benchmark                 7B2 , Qwen2.5-VL-7B3 , LLaVA-OneVision-7B4 , ConvLLaVA-
+contains 58,000 human-annotated QA pairs on 5,800 videos             7B5 , and Cambrian-1-13B6 . For video understanding tasks,
+derived from the ActivityNet dataset. The questions are              we adopt the same inference setup as the original Video-
+designed to cover a range of types, including motion, spatial        LLaVA code base7 , as it is publicly available.
+relationship, and temporal relationship, which challenge the
+model to understand and reason about the video content at            F. E FFICIENCY D ETAILS
+different levels and evaluate the performance of VideoQA
+                                                                     We present a comparative efficiency analysis of Sparse-
+models in long-term spatio-temporal reasoning.
+                                                                     VLM+, the baseline, and other pruning methods during the
+    TempCompass. [80] The TempCompass benchmark
+                                                                     inference phase in Table 1. In this section, we provide addi-
+evaluates the temporal perception abilities of Video LLMs
+                                                                     tional details on the CUDA time during the inference phase.
+through 410 open-domain videos and 7,540 task in-
+                                                                     Following VoCo-LLaMA [1], we primarily consider the fol-
+structions. It covers five temporal aspects—including ac-
+                                                                     lowing components that contribute to the reported CUDA
+tion, speed, direction, attribute change, and event or-
+                                                                     time: image encoding time (if applicable), KV cache load
+der—constructed via conflicting video pairs to mitigate
+                                                                     time (if applicable), and prefill forward time. We exclude
+single-frame biases. Spanning four task formats, TempCom-
+                                                                     other computational times that are not dependent on the
+pass provides a fine-grained and robust assessment of mod-
+                                                                     model itself and the caching strategy, such as model loading
+els’ capacity to reason over temporal dynamics.
+                                                                     time, from the CUDA time measurement. Specifically, the
+    LongVideoBench. [81] The LongVideoBench benchmark
+                                                                     attention operation is implemented by FlashAttention [44].
+is a large-scale benchmark for evaluating long-form video
+understanding in large multimodal models. It features 3,763
+varying-length web-collected videos (up to an hour long)
+with subtitles, across diverse topics. This benchmark intro-
+duces a novel referring reasoning task, where questions in-
+clude explicit references to specific video segments, requir-
+ing models to retrieve and reason over detailed multimodal
+context. It includes 6,678 human-annotated multiple-choice
+questions in 17 fine-grained categories.
+    MLVU. [82] The MLVU benchmark is the first compre-
+hensive benchmark designed to evaluate multimodal large
+language models on long video understanding tasks. It
+features a diverse set of long videos ranging from 3 minutes
+to 2 hours in length and includes nine evaluation tasks
+spanning multiple-choice and free-form generation formats.
+These tasks are categorized into holistic understanding,              1. https:github.com/haotian-liu/LLaVA
+single-detail understanding, and multi-detail understand-             2. https:github.com/dvlab-research/MGM
+                                                                      3. https://github.com/QwenLM/Qwen-VL
+ing, challenging models to process both global and local
+                                                                      4. https://github.com/EvolvingLMMs-Lab/LLaVA-OneVision-1.5
+information across long video content.                                5. https://github.com/alibaba/conv-llava
+    VideoMME. [83] The VideoMME benchmark is the first                6. https://github.com/cambrian-mllm/cambrian
+comprehensive benchmark specifically designed to evaluate             7. https://github.com/PKU-YuanGroup/Video-LLaVA.
+
+                                                                21
+

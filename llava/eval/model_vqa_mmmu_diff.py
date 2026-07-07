@@ -215,7 +215,7 @@ if __name__ == "__main__":
     parser.add_argument("--temperature", type=float, default=0.0)
     parser.add_argument("--top_p", type=float, default=None)
     parser.add_argument("--num_beams", type=int, default=1)
-    parser.add_argument("--max_new_tokens", type=int, default=128)
+    parser.add_argument("--max_new_tokens", type=int, default=16)
     parser.add_argument(
         "--multi-image-mode",
         type=str,
@@ -224,7 +224,12 @@ if __name__ == "__main__":
         help="How to handle rare MMMU samples with multiple image columns for this single-image LLaVA model.",
     )
     parser.add_argument("--fastv-k", type=int, default=2)
-    parser.add_argument("--fastv-r", type=float, default=0.5)
+    parser.add_argument(
+        "--fastv-r",
+        type=float,
+        default=0.8958333333333334,
+        help="Default keeps 60/576 image tokens and triggers _FASTV_PRUNE_SCHEDULES[60].",
+    )
     parser.add_argument("--fastv-sys-len", type=int, default=35)
     parser.add_argument("--fastv-image-len", type=int, default=576)
     parser.add_argument("--fastv-rope-table-len", type=int, default=1000)

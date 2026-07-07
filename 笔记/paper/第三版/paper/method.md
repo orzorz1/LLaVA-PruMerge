@@ -1,358 +1,218 @@
 \section{Method}
 
-\subsection{Overview}
+We formulate visual token pruning as coverage subset selection on a question-conditioned evidence graph.
+The method consists of three components that form a single logical chain.
+Section~\ref{sec:evidence-graph} constructs the evidence graph from the pruning-layer attention and calibrates its node signal, separating question-specific evidence from the common-mode baseline (Proposition~\ref{prop:invariance}).
+Section~\ref{sec:structural-centrality} calibrates the edge weights with the same operator, suppresses attention-sink artifacts, and aggregates the calibrated support into a question-guided structural centrality (Proposition~\ref{prop:commute}).
+Section~\ref{sec:coverage-selection} defines a monotone submodular evidence coverage objective on the calibrated signals (Proposition~\ref{prop:submodular}) and analyzes a spectrum of selection rules, from top-$K$ ranking, which is exactly optimal for the modular relaxation (Proposition~\ref{prop:modular}), to exact greedy selection with the $(1-1/e)$ approximation guarantee (Theorem~\ref{thm:greedy}).
+All proofs are given in the appendix.
+Every quantity used below is read from the attention weights already computed by the forward pass at the pruning layer; the method introduces no additional parameters and no extra forward computation.
 
-We propose an evidence coverage pruning framework for efficient vision-language inference.
-The method is designed around one principle: under a fixed token budget, the retained visual tokens should form a compact evidence subset for the current question rather than a list of independently salient patches.
-Given the hidden visual tokens at a pruning layer, the framework first estimates direct query-token relevance, then uses this relevance to guide token-token structural coverage, and finally selects a low-redundancy subset through a coarse-to-fine pruning process.
+\subsection{Question-Conditioned Evidence Graph}
+\label{sec:evidence-graph}
 
-The section is organized as follows.
-Section~\ref{sec:evidence-objective} formulates visual token pruning as question-conditioned evidence coverage.
-Section~\ref{sec:coverage-greedy} presents the exact greedy optimizer and its discrete optimization property.
-Section~\ref{sec:efficient-implementation} describes the efficient scoring and redundancy-aware selection used in practice.
-Section~\ref{sec:background-normalization} introduces background-normalized evidence scores.
-Section~\ref{sec:coarse-to-fine} describes the coarse-to-fine layer-wise pruning strategy.
-Section~\ref{sec:complexity} summarizes complexity, implementation variants, and the scope of the theory.
-
-\subsection{Visual Token Pruning as Evidence Coverage}
-\label{sec:evidence-objective}
-
-Consider a VLM that performs visual token pruning at layer $\ell$.
-Let the visual token representations before pruning be
-
+\textbf{Problem setup.}
+Consider a VLM that performs visual token pruning at layer $\ell$ of the language model.
+Let the visual token hidden states before pruning be
 $$
-H_\ell=\{h_i\}_{i=1}^{n},\qquad h_i\in\mathbb{R}^d,
+H_\ell=\{h_i\}_{i=1}^{n},\qquad h_i\in\mathbb{R}^{d},
 $$
-
-where $n$ is the number of visual tokens.
-Given a token budget $K\ll n$, pruning selects a subset
-
+where $n$ is the number of visual tokens and $d$ is the hidden dimension.
+The text tokens of the current question occupy the position set $\mathcal{T}_Q$.
+Given a budget $K\ll n$, pruning selects a retained set
 $$
-S\subseteq \{1,\ldots,n\},\qquad |S|\le K.
+S\subseteq\{1,\ldots,n\},\qquad |S|\le K,
 $$
+and all visual tokens outside $S$ are removed from subsequent layers.
 
-Most existing pruning methods reduce this problem to independent token ranking:
+Most existing methods reduce this problem to independent ranking, $S=\operatorname{TopK}_i(s_i)$, where $s_i$ is a per-token importance score.
+This reduction discards a key fact: the transformer at layer $\ell$ has already computed the pairwise relations among all tokens---the attention matrix is itself a graph.
+Independent ranking reads only a one-dimensional marginal of this graph (the per-node question response) and throws away the entire relational structure, which produces the two systematic failures discussed in the introduction: redundancy among retained tokens, and loss of low-response tokens that structurally support the key evidence.
 
+\textbf{Graph construction.}
+We organize the pruning-layer information into an evidence graph
 $$
-S=\operatorname{TopK}_{i}(s_i),
+\mathcal{G}_\ell=(\mathcal{V},\mathbf{W},a),
 $$
+whose three components are all read from the head-averaged attention $A_\ell$, where $A_\ell(p,q)$ denotes the attention weight from query position $p$ to key position $q$.
 
-where $s_i$ is an importance score derived from attention, feature norm, similarity, or another proxy.
-This ranking view is efficient, but it does not explicitly ask whether the selected set covers the evidence needed by the current question.
-It may spend the budget on multiple similar high-response patches while missing lower-response contextual tokens that support OCR, relations, counting, or local attributes.
+The node set $\mathcal{V}=\{1,\dots,n\}$ contains all visual tokens.
 
-We instead define a question-conditioned evidence coverage objective with explicit non-negative utilities.
-Let $A_\ell$ denote the head-averaged attention matrix at the pruning layer, let $\mathcal{I}$ be the visual-token positions, and let $\mathcal{T}_Q$ be the question/text positions available before pruning.
-For the $i$-th visual token, the default raw query-conditioned response is
-
+The node signal records the raw question-to-token response,
 $$
-a_i=\frac{1}{|\mathcal{T}_Q|}
-\sum_{q\in\mathcal{T}_Q} A_\ell(q,i).
+a_i=\sum_{q\in\mathcal{T}_Q}A_\ell(q,i),
 $$
+i.e., the total attention that all question tokens allocate to visual token $i$.
 
-If an implementation exposes only one query row for pruning, $\mathcal{T}_Q$ contains that row.
-To reduce shared image-level saliency and scale effects, we compute a leave-one background-normalized response
-
+The edge weights are the symmetrized visual-to-visual attention block,
 $$
-r_i
-=
-a_i-\frac{1}{n-1}\sum_{u\ne i}a_u.
+\mathbf{W}_{ji}=\tfrac12\big(A_\ell(j,i)+A_\ell(i,j)\big),\qquad i,j\in\mathcal{V},
 $$
+which measures the structural association strength between tokens $i$ and $j$.
+The symmetrization is grounded in an architectural fact rather than a modeling convenience: in a causal decoder, visual tokens are flattened in raster order and constrained by the causal mask, so for any pair $i<j$ only $A_\ell(j,i)$ is computed while $A_\ell(i,j)$ is identically zero.
+Each pair of patches is thus measured in exactly one direction, and that direction is determined by the arbitrary flattening convention rather than by any spatial semantics.
+Symmetrization mirrors the single measured direction to the masked side, recovering the fact that spatial structural association between patches carries no intrinsic direction, and simultaneously corrects the positional artifact that earlier raster positions are attended by more queries.
+We note that none of the formal results below requires the symmetry of the support matrix; only non-negativity is used.
+The framework therefore instantiates directly with a directed support matrix in architectures that apply bidirectional attention to image tokens.
 
-The signed value $r_i$ measures how much token $i$ stands out relative to the other visual tokens in the same image.
-Because the monotone coverage objective requires non-negative direct relevance, the default implementation maps this signed response through a monotone non-negative calibration:
+Finally, $a$ and $\mathbf{W}$ are taken from disjoint sub-blocks of the same attention tensor: $a$ from the text-query rows (how the question looks at the image) and $\mathbf{W}$ from the visual-query rows (how the image relates internally).
+They are computed by different query vectors and measure two different relations, while sharing one forward pass, which is what makes the entire construction free of extra computation.
 
+\subsection{Common-Mode Calibration and Structural Centrality}
+\label{sec:structural-centrality}
+
+\textbf{Calibrating the node signal.}
+The raw response $a$ cannot serve directly as evidence strength, because it mixes a question-specific component with a component shared by the whole image: image-level saliency and systematic attention-allocation biases (e.g., the global baseline inflated by attention sinks) raise all responses simultaneously and carry no information about which token matters for the current question.
+Decomposing $a$ into its mean component and its contrastive component,
 $$
-\rho_i=\phi(r_i),
+a=\bar a\,\mathbf{1}+(a-\bar a\,\mathbf{1}),\qquad \bar a=\frac1n\sum_{u=1}^n a_u,
+$$
+where $\mathbf{1}$ is the all-ones vector, we refer to the first term as the \emph{common-mode} component and the second as the \emph{differential} component that carries the question-specific evidence.
+We define the common-mode calibration
+$$
+r_i=a_i-\frac{1}{n-1}\sum_{u\ne i}a_u,
+$$
+i.e., each token's response minus the average response of the remaining $n-1$ tokens.
+This operator admits an exact algebraic characterization.
+
+\newtheorem{proposition}{Proposition}
+\begin{proposition}[Common-mode invariance]
+\label{prop:invariance}
+$r=\frac{n}{n-1}\big(I-\frac1n\mathbf{1}\mathbf{1}^{\!\top}\big)a$, i.e., $r$ is (up to a positive constant) the orthogonal projection of $a$ onto the zero-mean subspace.
+Consequently, for any constant $\beta$, $r(a+\beta\mathbf{1})=r(a)$: the calibrated signal is exactly invariant to any common-mode drift of the baseline.
+\end{proposition}
+
+The calibrated signal is then standardized within the image and lifted to the two non-negative quantities used by the coverage objective:
+$$
+\sigma_r=\frac1n\sum_{u=1}^n|r_u|+\epsilon,
 \qquad
-\phi(r)=\operatorname{softplus}(r/\eta),
-$$
-
-where $\eta$ is the mean absolute value of $\{r_i\}_{i=1}^{n}$ plus a small numerical constant.
-This choice preserves the ordering induced by $r_i$ while avoiding a hard zeroing of below-average tokens.
-Let
-
-$$
-M_{ji}\ge 0
-$$
-
-denote the structural support provided by token $h_i$ to token $h_j$.
-By default, $M$ is the visual-to-visual block of $A_\ell$:
-
-$$
-M_{ji}=A_\ell(j,i),\qquad j,i\in\mathcal{I},
-$$
-
-which is non-negative by construction.
-We use this attention block as a non-negative structural proxy, not as a causal, symmetric, or ground-truth spatial relation; in implementation, the self-diagonal is excluded from redundancy computation and causal-mask effects are handled by using the available attention entries at the pruning layer.
-If a variant uses cosine similarity instead, it must use a non-negative transform such as $\max(\operatorname{cos}(h_j,h_i),0)$ or $(\operatorname{cos}(h_j,h_i)+1)/2$; otherwise the monotone submodular analysis does not apply.
-
-To make structural support question-conditioned, we weight each visual token according to the signed background-normalized response:
-
-$$
-w_j=\frac{\exp(r_j/\tau)}
-{\sum_{u=1}^{n}\exp(r_u/\tau)},
-$$
-
-where $\tau>0$ is a temperature, set to $\tau=1$ unless otherwise specified.
-A token with larger $w_j$ is more likely to represent candidate evidence for the current question, and therefore its surrounding visual support receives more weight during subset construction.
-
-We define the layer-wise evidence coverage objective as
-
-$$
-F_\ell(S)
-=
-\sum_{i\in S}\rho_i
-+
-\lambda
-\sum_{j=1}^{n} w_j \max_{i\in S}M_{ji},
-$$
-
-where $\lambda\ge 0$ balances direct relevance and structural coverage, and $\max_{i\in S}M_{ji}=0$ when $S=\varnothing$.
-The first term preserves tokens directly aligned with the question.
-The second term encourages the retained set to cover attention-derived support for question-relevant tokens.
-The maximum operation is important: once a support pattern is already covered by one retained token under the proxy matrix $M$, selecting another similar token gives little additional coverage in the exact objective.
-Thus, the exact objective is designed to discourage redundant selections and favor complementary visual evidence.
-
-The ideal evidence-aware selection problem is
-
-$$
-S^\star
-=
-\operatorname*{arg\,max}_{S\subseteq\{1,\ldots,n\},\, |S|\le K}
-F_\ell(S).
-$$
-
-This objective is a local proxy defined at the pruning layer.
-It is not claimed to be exactly equivalent to the final hard-pruning loss of the full VLM.
-Its role is to provide a principled and computable selection criterion that captures the paper's central design goal: retain question-conditioned evidence coverage under a token budget.
-
-\subsection{Exact Greedy Evidence Coverage}
-\label{sec:coverage-greedy}
-
-The evidence coverage objective has a useful discrete optimization structure.
-Under the non-negativity conditions $\rho_i\ge0$, $M_{ji}\ge0$, $w_j\ge0$, and $\lambda\ge0$, $F_\ell(S)$ is monotone and submodular.
-Monotonicity follows because adding a token cannot decrease either direct relevance or non-negative coverage.
-Submodularity follows from diminishing returns: the more visual structure has already been covered by the current set, the smaller the additional coverage contributed by a new token.
-
-The exact greedy optimizer selects the token with the largest marginal gain:
-
-$$
-i_t
-=
-\operatorname*{arg\,max}_{i\notin S_{t-1}}
-\Delta(i\mid S_{t-1}),
-$$
-
-where
-
-$$
-\Delta(i\mid S)
-=
-F_\ell(S\cup\{i\})-F_\ell(S).
-$$
-
-By expanding $F_\ell$, the marginal gain has the closed form
-
-$$
-\Delta(i\mid S)
-=
-\rho_i
-+
-\lambda
-\sum_{j=1}^{n}w_j
-\left[
-M_{ji}-\max_{u\in S}M_{ju}
-\right]_+,
-$$
-
-where $[x]_+=\max(x,0)$.
-This formula makes the evidence coverage behavior explicit.
-A new token receives direct relevance reward through $\rho_i$, but its structural reward depends only on the support not already covered by $S$.
-If a token is similar to already selected evidence, its marginal structural gain is reduced.
-If a token has moderate direct relevance but covers an uncovered visual context around question-relevant tokens, it can still obtain a positive marginal gain.
-
-\textbf{Algorithm 1: Exact evidence greedy.}
-The exact optimizer initializes $S_0=\varnothing$ and $m_j(S_0)=0$ for all visual tokens $j$.
-At step $t$, it computes $\Delta(i\mid S_{t-1})$ for every unselected token $i$, selects the token $i_t$ with the largest marginal gain, updates $S_t=S_{t-1}\cup\{i_t\}$, and refreshes each coverage state by $m_j(S_t)=\max\{m_j(S_{t-1}),M_{ji_t}\}$.
-After $K$ steps, it returns $S_g=S_K$.
-This procedure is the algorithm analyzed by the submodular guarantee below.
-
-Let $S_g$ be the set selected by this exact greedy procedure after $K$ steps.
-By the standard result for monotone submodular maximization under a cardinality constraint,
-
-$$
-F_\ell(S_g)\ge (1-1/e)F_\ell(S^\star).
-$$
-
-This guarantee is deliberately local: it applies to the evidence coverage objective at the pruning layer and to exact greedy marginal selection.
-It should not be read as an end-to-end guarantee on final VQA accuracy or hard-pruning loss.
-Those quantities are evaluated empirically.
-
-\subsection{Efficient Scoring and Redundancy-Aware Selection}
-\label{sec:efficient-implementation}
-
-Computing the exact greedy marginal gain at every selection step requires maintaining the coverage state for all visual tokens.
-For efficient inference, we use a lightweight approximation that separates initial evidence scoring from redundancy-aware selection.
-When $S=\varnothing$, the exact marginal gain reduces to
-
-$$
-\Delta(i\mid \varnothing)
-=
-\rho_i
-+
-\lambda
-\sum_{j=1}^{n}w_jM_{ji}.
-$$
-
-We therefore define a single-token evidence score
-
-$$
-s_i=\rho_i+\lambda c_i,
+z_i=\frac{r_i}{\sigma_r},
 \qquad
-c_i=\sum_{j=1}^{n}w_jM_{ji}.
+\rho_i=\operatorname{softplus}(z_i),
+\qquad
+w_j=\frac{\exp(z_j)}{\sum_{u=1}^n\exp(z_u)},
+$$
+where $\sigma_r$ is the mean absolute magnitude of the calibrated signal (an image-adaptive scale), $\epsilon>0$ prevents division by zero, and $\operatorname{softplus}(x)=\log(1+e^{x})$ is a monotone non-negative map.
+Here $\rho_i\ge0$ is the \emph{direct evidence strength} of token $i$, and $w$ is the \emph{coverage-demand distribution} ($w_j\ge0$, $\sum_j w_j=1$) that specifies which parts of the graph the current question needs to cover.
+Because softmax is scale-sensitive, $\sigma_r$ acts as an adaptive temperature: $w$ sharpens when evidence concentrates on few tokens and flattens for global questions.
+
+\textbf{Calibrating the edges.}
+A token can be necessary not because of its own response but because it supports other key tokens.
+To quantify this, we apply the same row-wise calibration to the edge weights, followed by the non-negative lift:
+$$
+M_{ji}=\operatorname{softplus}\Big(\mathbf{W}_{ji}-\frac{1}{n-1}\sum_{u\ne i}\mathbf{W}_{ju}\Big),
+$$
+where $M_{ji}\ge0$ is the \emph{net structural support} that token $i$ provides to position $j$.
+The row-wise centering acts as a soft threshold that distinguishes two connection patterns.
+Attention-sink rows---tokens that receive indiscriminately high attention from all positions because softmax must allocate its budget somewhere---fall to near zero after subtracting the row mean and are flattened by the softplus.
+Selective structural support---rows that are strong only toward a few positions---remains significantly above the row mean and is preserved.
+A single operator thus separates ``uniformly high'' from ``selectively high''.
+
+\textbf{Question-guided structural centrality.}
+Weighting the calibrated support by the coverage demand yields, for every candidate token, a scalar summary of how much it supports the question-attended regions:
+$$
+c_i=\sum_{j=1}^{n}w_j\,M_{ji}.
+$$
+The order of the two factors expresses ``locate, then cover'': $w$ specifies where the question is looking, and $M$ answers whether candidate $i$ provides above-common-mode support there.
+Graph-theoretically, $c_i$ is the weighted degree centrality of node $i$ on the question-weighted graph, equivalently the readout at node $i$ of a one-step graph diffusion with source distribution $w$.
+Its computation admits an exact simplification.
+
+\begin{proposition}[Calibration-aggregation commutativity]
+\label{prop:commute}
+The common-mode calibration is a linear operator; hence row-wise calibrating $\mathbf{W}$ and then aggregating with $w$ equals aggregating first and then calibrating the resulting $n$-dimensional vector once (before the non-negative lift).
+\end{proposition}
+
+The latter form calibrates a single $n$-vector instead of an $n\times n$ matrix and is the formula used in our implementation; Proposition~\ref{prop:commute} certifies that this efficiency is an identity, not an approximation.
+
+Combining the two pathways, the per-token score is
+$$
+Y_i=\rho_i+\lambda\,c_i,
+$$
+where $\lambda\ge0$ balances direct evidence against structural support.
+In an OCR example, salient character patches score through $\rho$, while the adjacent stroke patches---low direct response but indispensable context---score through $c$: the support-loss failure is repaired at the scoring level.
+
+\subsection{Evidence Coverage Objective and Budgeted Selection}
+\label{sec:coverage-selection}
+
+\textbf{The coverage objective.}
+Per-token scores, however accurate, cannot express set-level interactions: if two high-score tokens cover the same region, the second should contribute less.
+We therefore price the retained set directly with the \emph{evidence coverage objective}
+$$
+F(S)=\sum_{i\in S}\rho_i
++\lambda\sum_{j=1}^{n}w_j\max_{i\in S}M_{ji},
+$$
+with the convention $\max_{i\in\varnothing}M_{ji}=0$.
+The first term accumulates the direct evidence carried by the set.
+The second term is a facility-location coverage: the coverage of position $j$ is determined by the single strongest supporter within $S$, weighted by how much the question cares about $j$.
+The maximum operator is the crux.
+Once a region is covered by some retained token, adding a similar token barely increases the maximum, so its marginal gain vanishes---redundancy is automatically discounted.
+Conversely, a token that is the unique supporter of an uncovered high-demand region enjoys a large marginal gain even if its own score is moderate---support is automatically preserved.
+The two failures of independent ranking are eliminated by one operator, at the objective level rather than by post-hoc heuristics.
+The ideal evidence coverage subset is
+$$
+S^\star=\operatorname*{arg\,max}_{|S|\le K}F(S).
 $$
 
-The score $s_i$ approximates the initial marginal utility of token $i$.
-The term $\rho_i$ captures direct query-token evidence relevance, while $c_i$ captures query-guided token-token structural support.
-This decomposition also clarifies why the method can retain tokens that are not directly high-response: a token with small $\rho_i$ can still be valuable if it strongly supports high-weight question-relevant tokens through $M_{ji}$.
+\begin{proposition}[Monotone submodularity]
+\label{prop:submodular}
+If $\rho_i\ge0$, $M_{ji}\ge0$, $w_j\ge0$, and $\lambda\ge0$, then $F$ is monotone non-decreasing and submodular: for any $A\subseteq B$ and $x\notin B$, $F(A\cup\{x\})-F(A)\ge F(B\cup\{x\})-F(B)$.
+\end{proposition}
 
-To approximate the diminishing-return effect of the coverage objective without explicitly updating all coverage states, we apply an MMR-style redundancy penalty during selection:
+The premises of Proposition~\ref{prop:submodular} are exactly the non-negativity conditions guaranteed by construction through the calibration chain of Section~\ref{sec:structural-centrality}; no additional assumption is imposed at selection time.
 
+\textbf{A spectrum of selection rules.}
+Maximizing a submodular function under a cardinality constraint is NP-hard, so we analyze a spectrum of three selection rules that share the same calibrated signals $(\rho,w,M)$ and differ only in how deeply they process the set-level coupling.
+
+\emph{Tier 1: top-$K$ on the modular relaxation.}
+Ignoring the coverage coupling reduces the objective to the modular function $G(S)=\sum_{i\in S}Y_i$, for which ranking is not a heuristic but an exact optimizer.
+
+\begin{proposition}[Modular optimality]
+\label{prop:modular}
+Under $|S|\le K$, the set of the $K$ largest $Y_i$ is a global maximizer of $G$.
+\end{proposition}
+
+Proposition~\ref{prop:modular} gives the deployed ranking rule a precise theoretical identity: top-$K$ is exactly optimal for its own, simpler target; what it does not model is the redundancy discount of the coverage term.
+
+\emph{Tier 2: MMR surrogate.}
+An intermediate rule approximates the coverage discount by feature similarity, selecting at step $t$
 $$
-i_t
-=
-\operatorname*{arg\,max}_{i\notin S_{t-1}}
-\left[
-s_i
--
-\gamma
-\max_{u\in S_{t-1}}\operatorname{sim}(h_i,h_u)
-\right],
+i_t=\operatorname*{arg\,max}_{i\notin S_{t-1}}
+\Big[\,Y_i-\gamma\max_{u\in S_{t-1}}\operatorname{sim}(h_i,h_u)\Big],
 $$
+where $\operatorname{sim}(\cdot,\cdot)$ is the cosine similarity of hidden states clipped at zero and $\gamma\ge0$ controls the redundancy penalty.
+This rule retains the similar-then-discount mechanism at $O(n)$ update cost per step, but its stepwise objective is not the marginal gain of $F$, so it does not inherit the guarantee below.
 
-where $\gamma\ge0$ controls redundancy suppression.
-The similarity penalty is an empirical surrogate for the coverage term
-
+\emph{Tier 3: exact greedy.}
+The standard greedy algorithm starts from $S_0=\varnothing$ and adds at each step the token with the largest true marginal gain, which has the closed form
 $$
-\sum_{j=1}^{n}w_j
-\left[
-M_{ji}-\max_{u\in S_{t-1}}M_{ju}
-\right]_+.
+\Delta(i\mid S)=\rho_i+\lambda\sum_{j=1}^{n}w_j\big[M_{ji}-m_j(S)\big]_+,
+\qquad
+m_j(S)=\max_{u\in S}M_{ju},
 $$
+where $[x]_+=\max(x,0)$ and $m_j(S)$ is the current coverage level of position $j$.
+A candidate is rewarded only for its contribution to the not-yet-covered demand.
+The implementation maintains the coverage vector $m\in\mathbb{R}^n$, computes $\Delta$ for all candidates in vectorized form, selects the maximizer $i_t$, and updates $m_j\leftarrow\max(m_j,M_{j,i_t})$.
+Note that $\Delta(i\mid\varnothing)=Y_i$: greedy's first step coincides with the top-scored token, and the tiers diverge only from the second token onward.
 
-It reduces the chance of repeatedly selecting visually similar tokens, but this surrogate rule is not covered by the exact greedy approximation theorem.
-In the default implementation, $\operatorname{sim}(h_i,h_u)$ is clipped cosine similarity, $\max(\operatorname{cos}(h_i,h_u),0)$.
-If an implementation uses exact marginal gains, it directly enjoys the submodular greedy guarantee above.
-If it uses the efficient MMR-style rule, the theoretical guarantee becomes conditional on the approximation error of the surrogate, and this paper does not prove that the MMR approximation error is small.
-The evaluation protocol therefore compares exact greedy, MMR-style selection, and vanilla top-$K$ selection to test the practical value of the efficient rule.
-
-\textbf{Algorithm 2: Efficient evidence surrogate.}
-The efficient rule first computes $r_i$, $\rho_i$, $w_i$, and $c_i$ for all visual tokens, then forms $s_i=\rho_i+\lambda c_i$.
-It initializes $S_0=\varnothing$.
-At step $t$, it selects the unselected token maximizing $s_i-\gamma\max_{u\in S_{t-1}}\operatorname{sim}(h_i,h_u)$, with the redundancy term set to zero when $S_{t-1}$ is empty.
-After $K$ steps, it returns the selected set.
-This rule is the deployed low-cost surrogate; its role is to approximate the evidence coverage principle under inference constraints, not to replace the exact greedy theorem.
-
-\subsection{Background-Normalized Evidence Responses}
-\label{sec:background-normalization}
-
-Raw query-derived responses may contain shared background effects caused by visual saliency, structural aggregation, or layer-wise scale variation.
-We use background normalization as a score calibration mechanism before constructing $\rho_i$ and the query-guided weights $w_j$.
-For a raw query response $a_i$, define the image-level mean
-
+\newtheorem{theorem}{Theorem}
+\begin{theorem}[Greedy approximation guarantee]
+\label{thm:greedy}
+For the non-negative, monotone, submodular $F$ with $F(\varnothing)=0$, the $K$-step greedy output $S_K$ satisfies
 $$
-\bar a=\frac{1}{n}\sum_{j=1}^{n}a_j.
+F(S_K)\ \ge\ \Big(1-\frac{1}{e}\Big)\max_{|S|\le K}F(S).
 $$
+\end{theorem}
 
-A centered response is
+\textbf{Complexity.}
+Each greedy round costs $O(n^2)$ and there are $K$ rounds, totaling $O(n^2K)$.
+For $n=576$ and $K=144$ this is about $5\times10^{7}$ multiply-adds, below $5\%$ of a single attention layer's forward computation at the pruning layer ($n^2d\approx1.4\times10^{9}$).
+Exact greedy is therefore a deployable option rather than an analysis-only construct.
 
-$$
-r_i=a_i-\bar a.
-$$
+\textbf{Layer-wise deployment.}
+The coverage formulation is local to one pruning layer, while token importance evolves across layers.
+To avoid premature hard decisions, we deploy the selection in a coarse-to-fine manner: an early layer $\ell_1$ retains a high-recall candidate set of size $K_1=\lceil\sqrt{nK}\rceil$ to remove clearly irrelevant tokens; the survivors are re-contextualized through subsequent layers; a later layer $\ell_2$ re-estimates the calibrated signals and performs the final selection under budget $K$.
 
-The leave-one version is
-
-$$
-r_i^{\mathrm{loo}}
-=
-a_i-\frac{1}{n-1}\sum_{j\ne i}a_j
-=
-\frac{n}{n-1}(a_i-\bar a).
-$$
-
-Thus, leave-one background subtraction is a positive rescaling of mean centering and does not change the ordering within a single branch.
-Its role is not to prove a causal effect of a token on the final answer.
-Instead, it removes shared additive offsets and stabilizes the scale of responses before combining query relevance and structural support.
-
-To satisfy the non-negativity required by the coverage objective, we map the normalized response into a non-negative relevance score:
-
-$$
-\rho_i=\phi(r_i),
-$$
-
-where the default calibration is $\phi(r)=\operatorname{softplus}(r/\eta)$.
-This default keeps below-background tokens at small but non-zero direct relevance, rather than destructively truncating them.
-ReLU, min-shift normalization, or naturally non-negative attention responses are treated as implementation variants.
-If a variant gives $\rho_i=0$, the token is not permanently excluded: it can still be selected through the structural coverage term if it provides strong support for high-weight question-relevant tokens.
-Similarly, the structural matrix $M$ is constructed as a non-negative support matrix, using attention weights or non-negative similarity transformations.
-This makes the assumptions used by the submodular analysis explicit and aligned with the implementation.
-
-\subsection{Coarse-to-Fine Layer-Wise Pruning}
-\label{sec:coarse-to-fine}
-
-The coverage formulation is local to a pruning layer, but visual token importance can evolve across layers.
-To reduce premature hard decisions, we apply pruning in a coarse-to-fine manner.
-At an early pruning layer $\ell_1$, the method keeps a relatively large candidate set to remove clearly irrelevant visual tokens while maintaining high recall of possible evidence.
-The retained tokens then continue through subsequent transformer layers, where their representations are re-contextualized in a cleaner visual context.
-At a later layer $\ell_2>\ell_1$, the method re-estimates evidence scores and performs a finer selection under the final token budget.
-Unless otherwise specified, the second stage is placed two layers after the first stage.
-For an original visual-token length $n$ and final budget $K$, the first-stage candidate budget is
-
-$$
-K_1=\left\lceil \sqrt{nK}\right\rceil,
-$$
-
-and the second-stage budget is $K_2=K$.
-This two-stage design is not a theoretical proof of cross-layer optimality.
-Rather, it is an engineering mechanism that addresses the myopic nature of layer-wise selection.
-The first stage reduces computation without aggressively committing to a tiny subset, while the second stage allows token-token relations to be updated before final pruning.
-The evaluation protocol includes comparisons among single-stage pruning, two-stage pruning, different pruning layers, and different stage gaps.
-
-Overall, the proposed method is a practical implementation of the evidence coverage principle.
-The theory justifies the local discrete objective and exact greedy optimizer; the efficient scoring, MMR-style redundancy control, background normalization, and coarse-to-fine scheduling are implementation choices designed to approximate this objective under realistic inference constraints.
-
-\subsection{Complexity, Variants, and Scope}
-\label{sec:complexity}
-
-The exact greedy optimizer provides the cleanest connection to the evidence coverage objective, but it requires updating the coverage state for all candidate tokens during each selection step.
-For an image with $n$ visual tokens and budget $K$, exact marginal selection requires maintaining terms of the form
-
-$$
-\max_{u\in S}M_{ju},\qquad j=1,\ldots,n,
-$$
-
-and evaluating candidate gains across the remaining tokens.
-With a precomputed support matrix $M$, a straightforward implementation costs $O(Kn^2)$ because each of the $K$ steps evaluates coverage gains for up to $n$ candidates over $n$ covered objects.
-Maintaining the current coverage vector $m_j(S)=\max_{u\in S}M_{ju}$ reduces repeated state construction but still leaves exact greedy heavier than a single ranking pass.
-This is feasible for analysis and ablation, but it can add overhead during deployment.
-The efficient implementation therefore uses the initial evidence score $s_i=\rho_i+\lambda c_i$ and an MMR-style redundancy penalty, which avoids explicitly updating all coverage values at every step.
-This design keeps the method training-free and compatible with existing LVLM inference code.
-
-The evaluation separates three variants.
-The exact greedy variant tests whether the proposed evidence coverage objective itself is useful.
-The efficient MMR-style variant tests whether the objective can be approximated with acceptable runtime overhead.
-Vanilla top-$K$ selection tests whether the benefit comes from evidence scoring alone or from redundancy-aware subset construction.
-These variants are important because the theoretical approximation guarantee applies to exact greedy selection over $F_\ell(S)$, while the deployed MMR-style rule is an empirical surrogate.
-
-The theory in this section has a deliberately limited scope.
-It does not assume that hard pruning is differentiable with respect to a continuous mask, and it does not provide a bound on final cross-entropy loss, answer logit margin, or VQA accuracy.
-It also does not model the complete cross-layer evolution of token representations after pruning.
-Instead, it formalizes a local decision principle at the pruning layer: retain a compact, question-conditioned, low-redundancy evidence subset.
-The connection between this local principle and end-to-end performance is tested through accuracy-efficiency curves, module ablations, retained-token visualizations, and evidence-alignment analyses.
-
-\subsection{Appendix Roadmap}
-
-The full proof of monotonicity, submodularity, the exact greedy approximation guarantee, and the conditional approximate greedy guarantee is provided in the appendix.
-The appendix also states the boundaries of the theory: it does not assume differentiability of hard pruning, does not require independent visual tokens, does not claim a true causal effect on final logits, and does not guarantee final accuracy directly.
-These boundaries are intentional, since the paper uses the theory to define and analyze a local evidence selection principle, while the evaluation protocol tests its end-to-end effect.
+\textbf{Scope of the guarantees.}
+Each formal result above is attributed to the exact object it describes: Proposition~\ref{prop:invariance} to the calibration operator, Proposition~\ref{prop:commute} to the implementation identity, Proposition~\ref{prop:submodular} and Theorem~\ref{thm:greedy} to the coverage objective and its exact greedy optimizer, and Proposition~\ref{prop:modular} to the modular relaxation optimized by top-$K$.
+None of these results is claimed to bound end-to-end answer accuracy; the relation between the pruning-layer proxy and downstream performance is established empirically.
+The three tiers share one set of signals and form a natural ablation axis---opening the set-level coupling step by step from top-$K$ through MMR to exact greedy measures the empirical value of the coverage mechanism.

@@ -162,6 +162,7 @@ python scripts/download_mmmu.py \
 ```Shell
 NUM_GPUS=4 bash scripts/eval_diff/mmmu_parallel.sh
 ```
+By default this MMMU script sets `FASTV_R=0.8958333333333334`, so the final visual-token keep count is 60 and the model uses `_FASTV_PRUNE_SCHEDULES[60]`: layer 2 keeps 253 tokens, layer 8 keeps 108 tokens, and layer 19 keeps 60 tokens.
 4. Useful overrides.
 ```Shell
 SPLIT=test NUM_GPUS=8 bash scripts/eval_diff/mmmu_parallel.sh

@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# 运行 diff 的核心 benchmark（MMBench/MME/POPE/GQA/SQA/TextVQA/VQAv2/SEED）
-# 在 3 个保留 token 数（默认 192/128/64）下顺序执行；TASKS 全选时共 24 个实验。
+# 运行 diff 的核心 benchmark（MMBench/MME/POPE/GQA/SQA/TextVQA/VQAv2/SEED/MMMU）
+# 在多个保留 token 数下顺序执行；TASKS 全选时共 9 * KEEP_TOKENS 个实验。
 #
 # 默认：
 #   NUM_GPUS=4
@@ -33,22 +33,27 @@ mkdir -p "${OUTPUT_DIR}"
 
 export PYTHONPATH="${ROOT}${PYTHONPATH:+:${PYTHONPATH}}"
 
-NUM_GPUS="${NUM_GPUS:-4}"
-GPU_IDS="${GPU_IDS:-4,5,6,7}"
-KEEP_TOKENS="${KEEP_TOKENS:-192}"
+NUM_GPUS="${NUM_GPUS:-7}"
+GPU_IDS="${GPU_IDS:-0,1,2,3,4,5,6}"
+KEEP_TOKENS="${KEEP_TOKENS:-64}"
 KEEP_TOKENS="${KEEP_TOKENS//,/ }"
 
 MODEL_PATH="${MODEL_PATH:-liuhaotian/llava-v1.5-7b}"
 MODEL_BASE="${MODEL_BASE:-}"
 MMBENCH_SPLIT="${MMBENCH_SPLIT:-mmbench_dev_20230712}"
+MMMU_DATA_PATH="${MMMU_DATA_PATH:-MMMU/MMMU}"
+MMMU_SPLIT="${MMMU_SPLIT:-validation}"
+MMMU_SUBJECTS="${MMMU_SUBJECTS:-ALL}"
+MMMU_CACHE_DIR="${MMMU_CACHE_DIR:-./playground/data/eval/mmmu/hf_cache}"
+MMMU_MULTI_IMAGE_MODE="${MMMU_MULTI_IMAGE_MODE:-grid}"
 
 FASTV_K="${FASTV_K:-2}"
 FASTV_SYS_LEN="${FASTV_SYS_LEN:-35}"
 FASTV_IMAGE_LEN="${FASTV_IMAGE_LEN:-576}"
-FASTV_DIFF_LAMBDA_TT="${FASTV_DIFF_LAMBDA_TT:-0.2}"
+FASTV_DIFF_LAMBDA_TT="${FASTV_DIFF_LAMBDA_TT:-3.0}"
 FASTV_DIFF_STAGE2_LAYER_OFFSET="${FASTV_DIFF_STAGE2_LAYER_OFFSET:-}"
 FASTV_DIFF_STAGE2_DIVERSITY_GAMMA="${FASTV_DIFF_STAGE2_DIVERSITY_GAMMA:-2.0}"
-FASTV_ROPE_POSITIONS="${FASTV_ROPE_POSITIONS:-absolute}"
+FASTV_ROPE_POSITIONS="${FASTV_ROPE_POSITIONS:-relative}"
 FASTV_ROPE_TABLE_LEN="${FASTV_ROPE_TABLE_LEN:-1000}"
 
 case "${FASTV_ROPE_POSITIONS}" in
@@ -59,8 +64,8 @@ case "${FASTV_ROPE_POSITIONS}" in
     ;;
 esac
 
-#TASKS=(mmbench mme pope gqa sqa textvqa vqav2 seed)
-TASKS=(mmbench)
+#TASKS=(mmbench mme pope gqa sqa textvqa vqav2 seed mmmu)
+TASKS=(mmmu)
 #TASKS=(sqa)
 FAIL=0
 
@@ -103,6 +108,39 @@ run_one() {
           PART_DIR="./playground/data/eval/mmbench/answers/${MMBENCH_SPLIT}/_${tag}_parts" \
           METRIC_TXT="${OUTPUT_DIR}/${tag}_metric.txt" \
           bash scripts/eval_diff/mmbench_parallel.sh
+      ) >"${log_file}" 2>&1
+      ;;
+    mmmu)
+      (
+        cd "${ROOT}" && \
+        env \
+          NUM_GPUS="${NUM_GPUS}" \
+          GPU_IDS="${GPU_IDS}" \
+          MODEL_PATH="${MODEL_PATH}" \
+          MODEL_BASE="${MODEL_BASE}" \
+          MODEL_SIZE="7b" \
+          DATA_PATH="${MMMU_DATA_PATH}" \
+          SPLIT="${MMMU_SPLIT}" \
+          SUBJECTS="${MMMU_SUBJECTS}" \
+          CACHE_DIR="${MMMU_CACHE_DIR}" \
+          FASTV_K="${FASTV_K}" \
+          FASTV_R="${fastv_r}" \
+          FASTV_SYS_LEN="${FASTV_SYS_LEN}" \
+          FASTV_IMAGE_LEN="${FASTV_IMAGE_LEN}" \
+          FASTV_DIFF_LAMBDA_TT="${FASTV_DIFF_LAMBDA_TT}" \
+          FASTV_DIFF_STAGE2_LAYER_OFFSET="${FASTV_DIFF_STAGE2_LAYER_OFFSET}" \
+          FASTV_DIFF_STAGE2_DIVERSITY_GAMMA="${FASTV_DIFF_STAGE2_DIVERSITY_GAMMA}" \
+          FASTV_ROPE_POSITIONS="${FASTV_ROPE_POSITIONS}" \
+          FASTV_ROPE_TABLE_LEN="${FASTV_ROPE_TABLE_LEN}" \
+          MULTI_IMAGE_MODE="${MMMU_MULTI_IMAGE_MODE}" \
+          EXPERIMENT="${tag}" \
+          OUT_DIR="./playground/data/eval/mmmu/answers/${MMMU_SPLIT}/${tag}" \
+          PART_DIR="./playground/data/eval/mmmu/answers/${MMMU_SPLIT}/${tag}/_parts" \
+          MERGED_JSON="./playground/data/eval/mmmu/answers/${MMMU_SPLIT}/${tag}/predictions.json" \
+          RAW_JSONL="./playground/data/eval/mmmu/answers/${MMMU_SPLIT}/${tag}/raw_responses.jsonl" \
+          METRIC_JSON="./playground/data/eval/mmmu/answers/${MMMU_SPLIT}/${tag}/metric.json" \
+          METRIC_TXT="${OUTPUT_DIR}/${tag}_metric.txt" \
+          bash scripts/eval_diff/mmmu_parallel.sh
       ) >"${log_file}" 2>&1
       ;;
     mme)
