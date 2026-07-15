@@ -10,6 +10,7 @@ Use ``model.generate(..., use_cache=False)`` — KV cache is incompatible with i
 
 from typing import List, Optional, Tuple, Union
 import inspect
+import os
 import types
 
 import torch
@@ -18,6 +19,138 @@ from transformers.modeling_outputs import BaseModelOutputWithPast
 from transformers.models.llama.modeling_llama import LlamaModel, logger
 
 from .fastv_diff import fastv_image_topk_indices_diverse
+
+# --- SparseVLM+ optional scoring tweaks (env-gated, default OFF) --------------
+# Both are opt-in and only change the token-scoring reduction; when unset the
+# behavior is byte-identical to plain head-mean scoring, so no other backbone /
+# experiment is affected unless the env var is explicitly set.
+#   FASTV_PRIORITY_HEADS_K > 0  -> SparseVLM+ §4.3 select_attn_head_by_sum:
+#       average only the top-K heads ranked by text->visual attention mass.
+#   FASTV_GRAVITY_CORRECTION=1  -> SparseVLM+ §4.2 attention gravity correction:
+#       divide attention by the pure-RoPE positional kernel before scoring.
+_FASTV_PRIORITY_HEADS_K = int(os.environ.get("FASTV_PRIORITY_HEADS_K", "0") or 0)
+_FASTV_GRAVITY_CORRECTION = os.environ.get("FASTV_GRAVITY_CORRECTION", "0").strip() == "1"
+
+if _FASTV_PRIORITY_HEADS_K > 0 or _FASTV_GRAVITY_CORRECTION:
+    print(
+        f"[FastV+diff] scoring tweaks ACTIVE: priority_heads_k={_FASTV_PRIORITY_HEADS_K}, "
+        f"gravity_correction={_FASTV_GRAVITY_CORRECTION}"
+    )
+
+_FASTV_GRAVITY_WARNED = set()
+
+
+def _fastv_gravity_warn_once(key, msg):
+    if key not in _FASTV_GRAVITY_WARNED:
+        _FASTV_GRAVITY_WARNED.add(key)
+        print(f"[FastV+diff][WARN] {msg}")
+
+
+def _fastv_rotate_half(x: torch.Tensor) -> torch.Tensor:
+    half = x.shape[-1] // 2
+    return torch.cat((-x[..., half:], x[..., :half]), dim=-1)
+
+
+def _fastv_rope_gravity_kernel(position_embeddings, model=None):
+    """SparseVLM+ §4.2: positional attention kernel of all-ones q/k under RoPE.
+
+    Mirrors the official code (ones q/k -> apply RoPE -> q @ k^T / sqrt(d)). The
+    kernel is identical across heads (all-ones inputs share cos/sin), so a
+    single [L, L] matrix is returned.
+
+    Supported rotary shapes:
+    - standard 1D RoPE: cos/sin [L, D] or [B, L, D]
+    - Qwen2.5-VL M-RoPE: cos/sin [3, B, L, D]; the effective cos/sin is composed
+      from the (temporal, height, width) components per config
+      rope_scaling["mrope_section"], exactly like apply_multimodal_rotary_pos_emb,
+      so the kernel matches the positional bias the attention actually applies.
+
+    Any other shape (or missing mrope metadata) warns once and returns None so
+    callers skip the correction instead of crashing.
+    """
+    if position_embeddings is None:
+        return None
+    cos, sin = position_embeddings
+    cos = cos.to(dtype=torch.float32)
+    sin = sin.to(dtype=torch.float32)
+    if cos.dim() == 2:  # [L, D] -> [1, L, D]
+        cos = cos.unsqueeze(0)
+        sin = sin.unsqueeze(0)
+    elif cos.dim() == 4 and int(cos.shape[0]) == 3:
+        # Qwen2.5-VL M-RoPE: interleave the 3 components along head_dim the same
+        # way apply_multimodal_rotary_pos_emb does (mrope_section covers half the
+        # head_dim; the list is doubled because cos/sin store [freqs, freqs]).
+        rope_scaling = getattr(getattr(model, "config", None), "rope_scaling", None)
+        mrope_section = rope_scaling.get("mrope_section") if isinstance(rope_scaling, dict) else None
+        if not mrope_section:
+            _fastv_gravity_warn_once(
+                "mrope_section",
+                "gravity correction: M-RoPE cos/sin detected but config.rope_scaling['mrope_section'] "
+                "is unavailable; skipping correction.",
+            )
+            return None
+        sections = list(mrope_section) * 2
+        if sum(sections) != int(cos.shape[-1]):
+            _fastv_gravity_warn_once(
+                "mrope_sum",
+                f"gravity correction: mrope_section {mrope_section} does not cover head_dim "
+                f"{int(cos.shape[-1])}; skipping correction.",
+            )
+            return None
+        cos = torch.cat([chunk[i % 3] for i, chunk in enumerate(cos.split(sections, dim=-1))], dim=-1)
+        sin = torch.cat([chunk[i % 3] for i, chunk in enumerate(sin.split(sections, dim=-1))], dim=-1)
+    if cos.dim() != 3:
+        _fastv_gravity_warn_once(
+            f"shape:{tuple(cos.shape)}",
+            f"gravity correction: unsupported rotary embedding shape {tuple(cos.shape)}; skipping correction.",
+        )
+        return None
+    head_dim = int(cos.shape[-1])
+    ones = torch.ones((1, cos.shape[-2], head_dim), device=cos.device, dtype=torch.float32)
+    q_rot = ones * cos[:1] + _fastv_rotate_half(ones) * sin[:1]
+    kernel = (q_rot[0] @ q_rot[0].transpose(0, 1)) / (head_dim ** 0.5)  # [L, L]
+    return kernel
+
+
+def _fastv_scoring_head_mean(attn_weights, sys_len, n_img, gravity_kernel=None):
+    """Reduce per-head attention [B, H, L, L] to the [L, L] scoring matrix.
+
+    Default path is exactly ``torch.mean(attn_weights, dim=1)[0]`` (all heads,
+    the pre-existing behavior). Optional tweaks:
+
+    - Priority heads (§4.3): with FASTV_PRIORITY_HEADS_K > 0, rank heads by total
+      text->visual attention mass and average only the top-K. Head selection runs
+      on the raw (pre-gravity) attention, matching official select_attn_head_by_sum,
+      and reduces H before any fp32 work.
+    - Gravity correction (§4.2): with a gravity_kernel, divide the head-mean by the
+      (head-identical) kernel. Equivalent to per-head division since the kernel is
+      shared and division is linear -- a single [L, L] op instead of an fp32
+      [H, L, L] copy, so ~H x less VRAM.
+    """
+    attn = attn_weights[0]  # [H, L, L]; FastV scoring assumes batch size 1
+    k = _FASTV_PRIORITY_HEADS_K
+    seq_len = int(attn.shape[-1])
+    img_start = max(0, min(int(sys_len), seq_len))
+    img_end = max(img_start, min(img_start + int(n_img), seq_len))
+    if 0 < k < int(attn.shape[0]) and img_start < img_end < seq_len:
+        head_mass = attn[:, img_end:, img_start:img_end].sum(dim=(1, 2))
+        top_heads = head_mass.topk(k).indices
+        attn = attn.index_select(0, top_heads)
+    elif k > 0:
+        # K was requested but unusable -- say so once instead of silently
+        # falling back to the all-head mean (indistinguishable from baseline).
+        _fastv_gravity_warn_once(
+            "priority_heads_skip",
+            f"priority heads: K={k} requested but skipped "
+            f"(heads={int(attn.shape[0])}, sys_len={img_start}, img_end={img_end}, seq_len={seq_len}).",
+        )
+    scores = attn.mean(dim=0)  # [L, L]; reduce heads first to keep fp32 work tiny
+    if gravity_kernel is not None and gravity_kernel.shape[-1] == scores.shape[-1]:
+        scores = scores.to(dtype=torch.float32) / gravity_kernel
+        # The ones-RoPE kernel can cross zero at some relative distances;
+        # neutralize the resulting inf/NaN entries instead of propagating them.
+        scores = torch.nan_to_num(scores, nan=0.0, posinf=0.0, neginf=0.0)
+    return scores
 
 # 显式多阶段剪枝：在 layer 执行完成后剪枝（layer 从 0 计数）
 # key = 最终保留视觉 token 数；value = [(layer, target_keep), ...]
@@ -196,8 +329,16 @@ class LlamaModelFastVDiff(LlamaModel):
                 **kwargs,
             )
 
-        # Need attention weights from layer (K-1) to select tokens before layer K.
-        output_attentions = True
+        # Attention weights from layer (K-1) are needed to select tokens before
+        # layer K, but ONLY at the scoring/prune layers -- which the per-layer
+        # `layer_out_att` (need_attn_for_prune / prune_map) already turns on.
+        # Do NOT force it globally: that made every layer materialize an fp32
+        # [B, H, L, L] attention matrix AND retain it in all_self_attns, blowing
+        # up VRAM on long visual sequences (e.g. llava_onevision). Honor the
+        # caller's request; otherwise fall back to the config default.
+        output_attentions = (
+            user_output_attentions if user_output_attentions is not None else output_attentions
+        )
 
         if input_ids is not None and inputs_embeds is not None:
             raise ValueError("You cannot specify both decoder_input_ids and decoder_inputs_embeds at the same time")
@@ -429,11 +570,18 @@ class LlamaModelFastVDiff(LlamaModel):
                 elif idx == AGG_LAYER:
                     if layer_outputs is None:
                         raise RuntimeError("FastV: expected previous layer outputs before agg layer")
-                    last_layer_attention_avg = torch.mean(layer_outputs[1], dim=1)[0]
-
                     n_img = int(IMAGE_TOKEN_LENGTH)
                     max_img_span = max(0, hidden_states.shape[1] - int(SYS_LENGTH))
                     n_img = max(1, min(n_img, max_img_span))
+
+                    gravity_kernel = (
+                        _fastv_rope_gravity_kernel(_compute_position_embeddings(hidden_states), self)
+                        if _FASTV_GRAVITY_CORRECTION
+                        else None
+                    )
+                    last_layer_attention_avg = _fastv_scoring_head_mean(
+                        layer_outputs[1], SYS_LENGTH, n_img, gravity_kernel=gravity_kernel
+                    )
 
                     if use_two_stage:
                         target_keep = max(FINAL_ATTENTION_RANK, int(round((n_img * FINAL_ATTENTION_RANK) ** 0.5)))
@@ -456,7 +604,15 @@ class LlamaModelFastVDiff(LlamaModel):
                 elif use_two_stage and stage2_enabled and idx == STAGE2_LAYER:
                     if layer_outputs is None:
                         raise RuntimeError("FastV: expected previous layer outputs before second prune layer")
-                    last_layer_attention_avg = torch.mean(layer_outputs[1], dim=1)[0]
+                    stage2_n_img = current_n_img if current_n_img is not None else IMAGE_TOKEN_LENGTH
+                    gravity_kernel = (
+                        _fastv_rope_gravity_kernel(_compute_position_embeddings(hidden_states), self)
+                        if _FASTV_GRAVITY_CORRECTION
+                        else None
+                    )
+                    last_layer_attention_avg = _fastv_scoring_head_mean(
+                        layer_outputs[1], SYS_LENGTH, stage2_n_img, gravity_kernel=gravity_kernel
+                    )
                     hidden_states, new_attention_mask, current_n_img = _prune_image_tokens(
                         last_layer_attention_avg,
                         hidden_states,
@@ -480,10 +636,17 @@ class LlamaModelFastVDiff(LlamaModel):
             hidden_states = layer_outputs[0]
 
             if prune_map is not None and idx in prune_map:
-                last_layer_attention_avg = torch.mean(layer_outputs[1], dim=1)[0]
                 n_img = current_n_img if current_n_img is not None else IMAGE_TOKEN_LENGTH
                 max_img_span = max(0, hidden_states.shape[1] - SYS_LENGTH)
                 n_img = max(1, min(int(n_img), max_img_span))
+                gravity_kernel = (
+                    _fastv_rope_gravity_kernel(_compute_position_embeddings(hidden_states), self)
+                    if _FASTV_GRAVITY_CORRECTION
+                    else None
+                )
+                last_layer_attention_avg = _fastv_scoring_head_mean(
+                    layer_outputs[1], SYS_LENGTH, n_img, gravity_kernel=gravity_kernel
+                )
                 target_keep = int(prune_map[idx])
                 # OneVision AnyRes: schedule targets are absolute counts for a
                 # fixed reference length (usually 729). Scale to the original
@@ -507,7 +670,11 @@ class LlamaModelFastVDiff(LlamaModel):
             if use_cache:
                 next_decoder_cache += (layer_outputs[-1],)
 
-            if layer_out_att:
+            if layer_out_att and all_self_attns is not None:
+                # Only retained when the caller asked for attentions. The prune
+                # layers compute attention for scoring (via layer_outputs[1]) and
+                # discard it in-place; accumulating those fp32 [B, H, L, L]
+                # tensors across all layers is what caused the OOM.
                 all_self_attns += (layer_outputs[1],)
 
         hidden_states = self.norm(hidden_states)

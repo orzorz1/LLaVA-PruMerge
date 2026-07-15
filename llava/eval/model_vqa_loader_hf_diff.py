@@ -35,16 +35,77 @@ from llava.utils import disable_torch_init
 
 
 def _model_device(model) -> torch.device:
+    # Prefer the vision tower device: Qwen2.5-VL's Conv3d patch embed must not
+    # run in float16 on CPU ("compute_columns3d" not implemented for Half).
+    for path in ("visual", "model.visual", "vision_tower"):
+        obj = model
+        ok = True
+        for part in path.split("."):
+            if not hasattr(obj, part):
+                ok = False
+                break
+            obj = getattr(obj, part)
+        if ok:
+            try:
+                return next(obj.parameters()).device
+            except StopIteration:
+                pass
     try:
         return next(model.parameters()).device
     except StopIteration:
         return torch.device("cuda" if torch.cuda.is_available() else "cpu")
 
 
-def _move_inputs(inputs, device):
+def _model_dtype(model) -> torch.dtype:
+    dtype = getattr(model, "dtype", None)
+    if isinstance(dtype, torch.dtype):
+        return dtype
+    try:
+        return next(model.parameters()).dtype
+    except StopIteration:
+        return torch.float16
+
+
+def _move_inputs(inputs, device, dtype=None):
+    """Move processor tensors to device; cast floating tensors to model dtype."""
+
+    def _cast(tensor):
+        if not isinstance(tensor, torch.Tensor):
+            return tensor
+        if dtype is not None and torch.is_floating_point(tensor):
+            return tensor.to(device=device, dtype=dtype, non_blocking=device.type == "cuda")
+        return tensor.to(device=device, non_blocking=device.type == "cuda")
+
+    if hasattr(inputs, "items"):
+        return {k: _cast(v) for k, v in inputs.items()}
     if hasattr(inputs, "to"):
-        return inputs.to(device)
-    return {k: (v.to(device) if hasattr(v, "to") else v) for k, v in inputs.items()}
+        moved = inputs.to(device)
+        if dtype is None or not hasattr(moved, "items"):
+            return moved
+        return {k: _cast(v) for k, v in moved.items()}
+    return inputs
+
+
+def _ensure_vision_on_cuda(model) -> None:
+    """Keep Qwen2.5-VL visual on CUDA; CPU float16 Conv3d raises compute_columns3d."""
+    visual = getattr(model, "visual", None)
+    if visual is None:
+        return
+    try:
+        visual_param = next(visual.parameters())
+    except StopIteration:
+        return
+    if visual_param.device.type != "cpu":
+        return
+    if not torch.cuda.is_available():
+        raise RuntimeError(
+            "Qwen2.5-VL vision tower is on CPU, but CUDA is unavailable. "
+            "CPU Conv3d does not support float16 (RuntimeError: compute_columns3d "
+            "not implemented for 'Half'). Use a GPU worker, or fix CUDA_VISIBLE_DEVICES."
+        )
+    target = torch.device("cuda:0")
+    print(f"[HF-diff][WARN] vision tower was on CPU; moving model to {target} to avoid Half Conv3d crash")
+    model.to(target)
 
 
 def _decode(processor, tokenizer, output_ids, prompt_len: int) -> str:
@@ -297,7 +358,13 @@ def _pad_tiny_image_for_processor(processor, image: Image.Image) -> Image.Image:
     return padded
 
 
-def build_processor_inputs(processor, question_text: str, image: Image.Image, device: torch.device):
+def build_processor_inputs(
+    processor,
+    question_text: str,
+    image: Image.Image,
+    device: torch.device,
+    dtype: torch.dtype = None,
+):
     if not hasattr(processor, "apply_chat_template") or not _processor_has_chat_template(processor):
         raise RuntimeError(
             "The HF diff eval entry requires a real processor/tokenizer chat_template. "
@@ -331,7 +398,7 @@ def build_processor_inputs(processor, question_text: str, image: Image.Image, de
             "Failed to build multimodal inputs from the processor chat_template. "
             "This runner stops here; fix the processor/model pair."
         ) from exc
-    return _move_inputs(inputs, device)
+    return _move_inputs(inputs, device, dtype=dtype)
 
 
 def eval_model(args):
@@ -376,7 +443,16 @@ def eval_model(args):
         raise RuntimeError("This eval entry requires an AutoProcessor-compatible backbone.")
     _configure_processor_pixels(processor, min_pixels=args.processor_min_pixels, max_pixels=args.processor_max_pixels)
 
+    _ensure_vision_on_cuda(model)
     device = _model_device(model)
+    infer_dtype = _model_dtype(model)
+    if device.type == "cpu" and infer_dtype in (torch.float16, torch.bfloat16):
+        raise RuntimeError(
+            f"Model is on CPU with dtype={infer_dtype}. Qwen2.5-VL visual Conv3d cannot run "
+            "in Half/BF16 on CPU (compute_columns3d). Check CUDA_VISIBLE_DEVICES / NUM_GPUS "
+            "so each worker sees a real GPU, or pass --device-map cuda:0."
+        )
+    print(f"[HF-diff] infer device={device} dtype={infer_dtype}")
     questions = [json.loads(line) for line in open(os.path.expanduser(args.question_file), "r", encoding="utf-8")]
     questions = get_chunk(questions, args.num_chunks, args.chunk_idx)
     dataset = JsonlImageDataset(questions, args.image_folder)
@@ -387,7 +463,7 @@ def eval_model(args):
     with open(answers_file, "w", encoding="utf-8") as out:
         for row, image in tqdm(loader, total=len(dataset)):
             prompt_text = apply_prompt_style(row["text"], args.prompt_style)
-            inputs = build_processor_inputs(processor, prompt_text, image, device)
+            inputs = build_processor_inputs(processor, prompt_text, image, device, dtype=infer_dtype)
             _set_runtime_fastv_span(model, processor, tokenizer, inputs)
             input_len = int(inputs["input_ids"].shape[-1])
             with torch.inference_mode():
@@ -445,7 +521,9 @@ if __name__ == "__main__":
     parser.add_argument("--top_p", type=float, default=None)
     parser.add_argument("--num_beams", type=int, default=1)
     parser.add_argument("--max_new_tokens", type=int, default=128)
-    parser.add_argument("--device-map", type=str, default="auto")
+    # Prefer a single CUDA device over "auto": accelerate auto-offload can leave
+    # Qwen2.5-VL's visual on CPU, and CPU float16 Conv3d raises compute_columns3d.
+    parser.add_argument("--device-map", type=str, default="cuda:0")
     parser.add_argument("--load-8bit", action="store_true")
     parser.add_argument("--load-4bit", action="store_true")
     parser.add_argument("--fastv-k", type=int, default=2)

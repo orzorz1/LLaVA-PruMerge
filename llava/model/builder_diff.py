@@ -197,6 +197,18 @@ def load_pretrained_model_diff(
     if backbone_spec is not None and int(fastv_image_len) == 576:
         fastv_image_len = int(backbone_spec.image_token_length)
 
+    # Single-process HF eval should keep the whole Qwen2.5-VL / OneVision model on
+    # one GPU. device_map="auto" can offload visual to CPU; Qwen patch_embed uses
+    # Conv3d which raises "compute_columns3d not implemented for 'Half'" on CPU fp16.
+    if (
+        backbone_spec is not None
+        and backbone_spec.name in {"qwen2.5-vl-7b", "llava-onevision-7b"}
+        and kwargs.get("device_map") == "auto"
+        and torch.cuda.is_available()
+    ):
+        kwargs["device_map"] = {"": 0}
+        print("[FastV+diff] remapping device_map=auto -> {'' : 0} for HF vision Conv3d safety")
+
     def _version_lt(version, minimum):
         def _parts(value):
             nums = []
@@ -534,6 +546,21 @@ def load_pretrained_model_diff(
                     else ""
                 )
             )
+            # Final guard: vision tower must stay on CUDA for Conv3d half/bf16.
+            visual = getattr(model, "visual", None)
+            if visual is not None:
+                try:
+                    vdev = next(visual.parameters()).device
+                except StopIteration:
+                    vdev = None
+                if vdev is not None and vdev.type == "cpu" and torch.cuda.is_available():
+                    print("[FastV+diff][WARN] external backbone visual on CPU; moving model to cuda:0")
+                    model.to(torch.device("cuda:0"))
+                elif vdev is not None and vdev.type == "cpu":
+                    raise RuntimeError(
+                        f"Backbone '{backbone_spec.name}' visual is on CPU with no CUDA available. "
+                        "CPU float16 Conv3d is unsupported (compute_columns3d / Half)."
+                    )
 
     image_processor = None
     if backbone_spec is not None and not use_native_llava_loader:

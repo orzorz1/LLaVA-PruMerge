@@ -5,8 +5,8 @@ set -e
 ROOT="$(cd "$(dirname "$0")/../../.." && pwd)"
 cd "$ROOT"
 
-#SUITES="${SUITES:-llava_onevision}"
-SUITES="${SUITES:-llava_onevision convllava}"
+SUITES="${SUITES:-llava_onevision}"
+#SUITES="${SUITES:-qwen25_vl convllava}"
 #SUITES="${SUITES:-cambrian}"
 SUITE_TIMEOUT="${SUITE_TIMEOUT:-}"
 FAILED_SUITES=()
