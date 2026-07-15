@@ -33,11 +33,27 @@ STAGE2_LAYER_OFFSET="${FASTV_DIFF_STAGE2_LAYER_OFFSET:-2}"
 STAGE2_DIVERSITY_GAMMA="${FASTV_DIFF_STAGE2_DIVERSITY_GAMMA:-3.00}"
 FASTV_ROPE_POSITIONS="${FASTV_ROPE_POSITIONS:-absolute}"
 FASTV_ROPE_TABLE_LEN="${FASTV_ROPE_TABLE_LEN:-1000}"
+FASTV_PRUNE_LAYERS="${FASTV_PRUNE_LAYERS:-}"
+FASTV_PRUNE_SCHEDULE="${FASTV_PRUNE_SCHEDULE:-}"
 MAX_NEW_TOKENS="${MAX_NEW_TOKENS:-128}"
 MULTI_IMAGE_MODE="${MULTI_IMAGE_MODE:-grid}"
 
 mkdir -p "$PART_DIR" "$OUT_DIR"
 rm -f "$PART_DIR"/part_*.json "$PART_DIR"/part_*.jsonl "$MERGED_JSON" "$RAW_JSONL"
+
+# Pre-generate the HF dataset cache serially before spawning workers.
+# Concurrent load_dataset generation from N workers races on the cache
+# filelocks and can deadlock silently mid-subject.
+echo "[parallel] warming MMMU dataset cache (single process)"
+python - "$DATA_PATH" "$SPLIT" "$SUBJECTS" "$CACHE_DIR" <<'PY'
+import sys
+sys.path.insert(0, ".")
+from llava.eval.mmmu_utils import load_mmmu_dataset, parse_subjects
+
+data_path, split, subjects, cache_dir = sys.argv[1:5]
+load_mmmu_dataset(data_path, split, parse_subjects(subjects), cache_dir=cache_dir)
+print("[parallel] dataset cache ready")
+PY
 
 pids=()
 _parallel_kill_workers() {
@@ -60,6 +76,10 @@ fi
 
 _mb=()
 [[ -n "$MODEL_BASE" ]] && _mb=(--model-base "$MODEL_BASE")
+_prune_layers=()
+[[ -n "$FASTV_PRUNE_LAYERS" ]] && _prune_layers=(--fastv-prune-layers "$FASTV_PRUNE_LAYERS")
+_prune_schedule=()
+[[ -n "$FASTV_PRUNE_SCHEDULE" ]] && _prune_schedule=(--fastv-prune-schedule "$FASTV_PRUNE_SCHEDULE")
 
 for i in $(seq 0 $((NUM_GPUS - 1))); do
   if [[ -n "$GPU_IDS" ]]; then
@@ -85,6 +105,8 @@ for i in $(seq 0 $((NUM_GPUS - 1))); do
     --fastv-r "$FASTV_R" \
     --fastv-sys-len "$FASTV_SYS_LEN" \
     --fastv-image-len "$FASTV_IMAGE_LEN" \
+    "${_prune_layers[@]}" \
+    "${_prune_schedule[@]}" \
     --fastv-rope-positions-after-prune "$FASTV_ROPE_POSITIONS" \
     --fastv-rope-table-len "$FASTV_ROPE_TABLE_LEN" \
     --fastv-diff-lambda-tt "$LAMBDA_TT" \

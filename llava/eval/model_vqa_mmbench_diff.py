@@ -77,6 +77,8 @@ def eval_model(args):
         fastv_diff_lambda_tt=args.fastv_diff_lambda_tt,
         fastv_diff_stage2_layer_offset=args.fastv_diff_stage2_layer_offset,
         fastv_diff_stage2_diversity_gamma=args.fastv_diff_stage2_diversity_gamma,
+        fastv_prune_layers=args.fastv_prune_layers,
+        fastv_prune_schedule=args.fastv_prune_schedule,
     )
 
     questions = pd.read_table(os.path.expanduser(args.question_file))
@@ -206,6 +208,8 @@ if __name__ == "__main__":
     parser.add_argument("--fastv-diff-lambda-tt", type=float, default=1.0)
     parser.add_argument("--fastv-diff-stage2-layer-offset", type=int, default=2)
     parser.add_argument("--fastv-diff-stage2-diversity-gamma", type=float, default=0.20)
+    parser.add_argument("--fastv-prune-layers", type=str, default=None)
+    parser.add_argument("--fastv-prune-schedule", type=str, default=None)
     args = parser.parse_args()
 
     eval_model(args)

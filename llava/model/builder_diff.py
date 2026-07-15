@@ -4,22 +4,168 @@
 #    Original builder.py is unchanged.
 
 import os
+import json
 import warnings
 import shutil
+import sys
+
+# sentencepiece==0.1.99 ships protobuf stubs generated for the old runtime.
+# Newer protobuf can still load them through the pure-Python implementation.
+os.environ.setdefault("PROTOCOL_BUFFERS_PYTHON_IMPLEMENTATION", "python")
 
 import transformers
 from transformers import AutoTokenizer, AutoModelForCausalLM, AutoConfig, BitsAndBytesConfig
 import torch
 
-from llava.model import LlavaMPTForCausalLM
+if not hasattr(torch, "compiler"):
+    class _TorchCompilerCompat:
+        @staticmethod
+        def disable(fn=None, *args, **kwargs):
+            if fn is None:
+                return lambda inner_fn: inner_fn
+            return fn
+
+    torch.compiler = _TorchCompilerCompat()
+
 from llava.model.language_model.backbone_diff_common import (
     build_backbone_prune_schedule,
+    build_prune_schedule_from_layers,
+    parse_prune_schedule,
     get_all_diff_backbone_specs,
     resolve_backbone_spec,
 )
-from llava.model.language_model.llava_llama_diff import LlavaLlamaForCausalLMFastVDiff
-from llava.model.language_model.llama_model_diff import configure_llama_fastv_diff, patch_llama_like_model_fastv_diff
 from llava.constants import DEFAULT_IMAGE_PATCH_TOKEN, DEFAULT_IM_START_TOKEN, DEFAULT_IM_END_TOKEN
+
+
+def _patch_interpolate_bf16_fallback():
+    """torch<2.1 CUDA has no bfloat16 kernel for bilinear/bicubic interpolate
+    (used by LLaVA-OneVision's pack_image_features). Retry through float32 only
+    when the native call raises, so supported dtypes/modes are untouched."""
+    import torch.nn.functional as F
+
+    if getattr(F.interpolate, "_bf16_fallback", False):
+        return
+
+    _orig_interpolate = F.interpolate
+
+    def _interpolate(input, *args, **kwargs):
+        try:
+            return _orig_interpolate(input, *args, **kwargs)
+        except (RuntimeError, NotImplementedError):
+            if isinstance(input, torch.Tensor) and input.is_cuda and input.dtype == torch.bfloat16:
+                return _orig_interpolate(input.float(), *args, **kwargs).to(input.dtype)
+            raise
+
+    _interpolate._bf16_fallback = True
+    F.interpolate = _interpolate
+
+
+def _read_local_config_dict(model_path):
+    config_path = os.path.join(os.path.expanduser(str(model_path)), "config.json")
+    if not os.path.isfile(config_path):
+        return None
+    with open(config_path, "r", encoding="utf-8") as f:
+        return json.load(f)
+
+
+def _validate_external_backbone_checkpoint(backbone_spec, model_path):
+    if backbone_spec is None:
+        return
+
+    cfg = _read_local_config_dict(model_path)
+    model_path_lc = str(model_path).lower()
+
+    if backbone_spec.name == "llava-onevision-7b":
+        model_type = (cfg or {}).get("model_type")
+        architectures = (cfg or {}).get("architectures") or []
+        original_repo_id = "lmms-lab/llava-onevision-qwen2-7b-ov"
+        original_basename = "llava-onevision-qwen2-7b-ov"
+        model_path_parts = model_path_lc.rstrip("/").split("/")
+        path_looks_original = model_path_lc == original_repo_id or (
+            bool(model_path_parts) and model_path_parts[-1] == original_basename
+        )
+        is_original_next = model_type in {"llava", "llava_qwen"} or (cfg is None and path_looks_original)
+        if is_original_next:
+            raise RuntimeError(
+                "The selected LLaVA-OneVision checkpoint is the original LLaVA-NeXT llava_qwen format "
+                f"(model_type={model_type!r}, architectures={architectures!r}). "
+                "Loading it through the Hugging Face AutoProcessor/Transformers-native diff runner is invalid: "
+                "Transformers initializes the language model, vision tower, and projector weights from scratch. "
+                "Use llava-hf/llava-onevision-qwen2-7b-ov-hf for this runner, or add a dedicated LLaVA-NeXT "
+                "llava_qwen diff adapter before enabling the original checkpoint."
+            )
+
+
+def _patch_convllava_vision_tower_path(backbone_spec, config, model_path):
+    if backbone_spec is None or backbone_spec.name != "convllava-7b":
+        return config
+
+    vision_tower = getattr(config, "mm_vision_tower", None)
+    if not vision_tower or os.path.isdir(os.path.expanduser(str(vision_tower))):
+        return config
+    if "convnext" not in str(vision_tower).lower():
+        return config
+
+    model_dir = os.path.abspath(os.path.expanduser(str(model_path))) if os.path.isdir(os.path.expanduser(str(model_path))) else os.getcwd()
+    candidates = []
+    env_vision_tower = os.environ.get("CONVLLAVA_VISION_TOWER", "").strip()
+    if env_vision_tower:
+        candidates.append(env_vision_tower)
+    candidates.extend((
+        os.path.join(os.getcwd(), "checkpoints", "convllava-convnext-1536"),
+        os.path.join(os.getcwd(), "checkpoints", "ConvLLaVA-ConvNeXt-1536"),
+        os.path.join(os.getcwd(), "checkpoints", "ConvLLaVA", "ConvLLaVA-ConvNeXt-1536"),
+        os.path.join(os.path.dirname(model_dir), "convllava-convnext-1536"),
+        os.path.join(os.path.dirname(model_dir), "ConvLLaVA-ConvNeXt-1536"),
+        os.path.join(os.path.dirname(model_dir), "ConvLLaVA", "ConvLLaVA-ConvNeXt-1536"),
+    ))
+    for candidate in candidates:
+        candidate = os.path.abspath(os.path.expanduser(candidate))
+        if os.path.isfile(os.path.join(candidate, "config.json")):
+            config.mm_vision_tower = candidate
+            print(f"[ConvLLaVA] using local vision tower: {candidate}")
+            return config
+    if os.environ.get("CONVLLAVA_ALLOW_REMOTE_VISION_TOWER", "").strip() == "1":
+        return config
+    searched = ", ".join(os.path.abspath(os.path.expanduser(x)) for x in candidates)
+    raise RuntimeError(
+        "ConvLLaVA requires the ConvNeXt vision tower locally for offline/reproducible runs. "
+        f"The checkpoint config points to {vision_tower!r}, but no local config.json was found. "
+        "Download ConvLLaVA/ConvLLaVA-ConvNeXt-1536 to checkpoints/convllava-convnext-1536, "
+        "or set CONVLLAVA_VISION_TOWER to that local directory. "
+        f"Searched: {searched}"
+    )
+    return config
+
+
+def _import_cambrian_registration():
+    root = os.path.abspath(os.getcwd())
+    candidates = []
+    extra_path = os.environ.get("CAMBRIAN_CODE_PATH", "").strip()
+    if extra_path:
+        candidates.append(extra_path)
+    candidates.extend(
+        (
+            os.path.join(root, "third_party", "cambrian"),
+            os.path.join(root, "external", "cambrian"),
+            os.path.join(root, "..", "cambrian"),
+            os.path.join(root, "..", "Cambrian"),
+        )
+    )
+    for candidate in candidates:
+        candidate = os.path.abspath(os.path.expanduser(candidate))
+        if os.path.isfile(os.path.join(candidate, "cambrian", "model", "language_model", "cambrian_llama.py")):
+            if candidate not in sys.path:
+                sys.path.insert(0, candidate)
+            break
+    try:
+        import cambrian.model.language_model.cambrian_llama  # noqa: F401
+    except ImportError as exc:
+        raise RuntimeError(
+            "Cambrian checkpoint uses model_type='cambrian_llama', which is not registered in this environment. "
+            "Install the official Cambrian code in the active environment, or set CAMBRIAN_CODE_PATH to the "
+            "official Cambrian repository root before running this script."
+        ) from exc
 
 
 def load_pretrained_model_diff(
@@ -40,6 +186,8 @@ def load_pretrained_model_diff(
     fastv_diff_lambda_tt=1.0,
     fastv_diff_stage2_layer_offset=2,
     fastv_diff_stage2_diversity_gamma=0.20,
+    fastv_prune_layers=None,
+    fastv_prune_schedule=None,
     **kwargs,
 ):
     """Same as ``load_pretrained_model_fastv`` but uses ``LlavaLlamaForCausalLMFastVDiff`` (diff token scoring)."""
@@ -48,6 +196,37 @@ def load_pretrained_model_diff(
     user_fastv_image_len = fastv_image_len
     if backbone_spec is not None and int(fastv_image_len) == 576:
         fastv_image_len = int(backbone_spec.image_token_length)
+
+    def _version_lt(version, minimum):
+        def _parts(value):
+            nums = []
+            for part in str(value).split("."):
+                digits = ""
+                for ch in part:
+                    if ch.isdigit():
+                        digits += ch
+                    else:
+                        break
+                nums.append(int(digits or 0))
+            return tuple(nums)
+
+        left = _parts(version)
+        right = _parts(minimum)
+        size = max(len(left), len(right))
+        left = left + (0,) * (size - len(left))
+        right = right + (0,) * (size - len(right))
+        return left < right
+
+    if backbone_spec is not None and backbone_spec.name in {"qwen2.5-vl-7b", "llava-onevision-7b"}:
+        min_transformers = "4.49.0"
+        if _version_lt(transformers.__version__, min_transformers):
+            raise RuntimeError(
+                f"{backbone_spec.name} requires transformers>={min_transformers}, "
+                f"but this environment has transformers=={transformers.__version__}. "
+                "Create/activate the new backbone environment, then install a pinned "
+                "transformers version that still supports torch==2.0.1: "
+                'pip install "transformers==4.49.0" "accelerate==0.26.1" qwen-vl-utils'
+            )
 
     if device != "cuda":
         kwargs["device_map"] = {"": device}
@@ -64,9 +243,32 @@ def load_pretrained_model_diff(
         )
     else:
         kwargs["torch_dtype"] = torch.float16
+        # Qwen2/Qwen2.5-family checkpoints (Qwen2.5-VL, LLaVA-OneVision) ship in
+        # bfloat16; fp16 overflows their activations and generation degenerates
+        # (NaN logits -> argmax picks token 0 == "!" for Qwen2 vocab).
+        if backbone_spec is not None and backbone_spec.name in {"qwen2.5-vl-7b", "llava-onevision-7b"}:
+            if torch.cuda.is_available() and torch.cuda.is_bf16_supported():
+                kwargs["torch_dtype"] = torch.bfloat16
+                # torch<2.1 CUDA lacks bf16 bilinear interpolate, which OneVision's
+                # pack_image_features needs; fall back through fp32 there.
+                _patch_interpolate_bf16_fallback()
+            else:
+                print(
+                    f"[FastV+diff][WARN] {backbone_spec.name} is a bfloat16 checkpoint but this GPU "
+                    "lacks bf16 support; loading in float16 may degenerate outputs."
+                )
+
+    if backbone_spec is not None and use_fastv_diff:
+        # FastV/diff requires attention weights. Newer HF backbones often default
+        # to SDPA/flash implementations that may not return attentions.
+        kwargs.setdefault("attn_implementation", "eager")
 
     def _build_backbone_schedule():
         keep_tokens = max(1, int(round(fastv_image_len * (1.0 - fastv_r))))
+        if fastv_prune_schedule is not None:
+            return parse_prune_schedule(fastv_prune_schedule), keep_tokens
+        if fastv_prune_layers is not None:
+            return build_prune_schedule_from_layers(fastv_image_len, keep_tokens, fastv_prune_layers), keep_tokens
         if backbone_spec is None:
             return None, keep_tokens
         return build_backbone_prune_schedule(backbone_spec, keep_tokens), keep_tokens
@@ -96,13 +298,61 @@ def load_pretrained_model_diff(
     def _external_model_class_for_backbone():
         if backbone_spec is None:
             return AutoModelForCausalLM
+        def _require_transformers_class(class_name):
+            model_cls = getattr(transformers, class_name, None)
+            if model_cls is None:
+                raise RuntimeError(
+                    f"Backbone preset '{backbone_spec.name}' requires transformers.{class_name}, "
+                    f"but transformers=={transformers.__version__} does not expose it. "
+                    "Install the pinned SparseVLM+ backbone environment, e.g. "
+                    'pip install "transformers==4.49.0" "accelerate==0.26.1" qwen-vl-utils'
+                )
+            return model_cls
+
         if backbone_spec.name == "qwen2.5-vl-7b":
-            return getattr(transformers, "Qwen2_5_VLForConditionalGeneration", AutoModelForCausalLM)
+            return _require_transformers_class("Qwen2_5_VLForConditionalGeneration")
         if backbone_spec.name == "llava-onevision-7b":
-            return getattr(transformers, "LlavaOnevisionForConditionalGeneration", AutoModelForCausalLM)
+            return _require_transformers_class("LlavaOnevisionForConditionalGeneration")
+        if backbone_spec.name == "convllava-7b":
+            raise RuntimeError(
+                "ConvLLaVA is a native LLaVA-compatible backbone in this codebase. "
+                "Do not load it through the Hugging Face AutoProcessor/AutoModel runner; "
+                "use llava.eval.model_vqa_loader_diff or scripts/eval_diff/native_jsonl_parallel.sh."
+            )
+        if backbone_spec.name == "cambrian-1-13b":
+            _import_cambrian_registration()
+            return AutoModelForCausalLM
         return AutoModelForCausalLM
 
-    use_native_llava_loader = "llava" in model_name.lower() and backbone_spec is None
+    def _llava_mpt_model_cls():
+        from llava.model import LlavaMPTForCausalLM
+
+        return LlavaMPTForCausalLM
+
+    def _llava_llama_diff_model_cls():
+        from llava.model.language_model.llava_llama_diff import LlavaLlamaForCausalLMFastVDiff
+
+        return LlavaLlamaForCausalLMFastVDiff
+
+    def _llama_diff_patchers():
+        # Some recent transformers builds evaluate annotations in
+        # integrations/accelerate.py before binding ``nn``.  Provide it here so
+        # importing LlamaModel does not fail in those environments.
+        import builtins
+        import torch.nn as nn
+
+        if not hasattr(builtins, "nn"):
+            builtins.nn = nn
+        from llava.model.language_model.llama_model_diff import (
+            configure_llama_fastv_diff,
+            patch_llama_like_model_fastv_diff,
+        )
+
+        return configure_llama_fastv_diff, patch_llama_like_model_fastv_diff
+
+    use_native_llava_loader = ("llava" in model_name.lower() and backbone_spec is None) or (
+        backbone_spec is not None and backbone_spec.name == "convllava-7b"
+    )
 
     if use_native_llava_loader:
         if "lora" in model_name.lower() and model_base is None:
@@ -118,7 +368,7 @@ def load_pretrained_model_diff(
                 lora_cfg_pretrained = AutoConfig.from_pretrained("liuhaotian/llava-v1.5-7b-lora")
             tokenizer = AutoTokenizer.from_pretrained(model_base, use_fast=False)
             print("Loading LLaVA (FastV stack) from base model...")
-            model = LlavaLlamaForCausalLMFastVDiff.from_pretrained(
+            model = _llava_llama_diff_model_cls().from_pretrained(
                 model_base, low_cpu_mem_usage=True, config=lora_cfg_pretrained, **kwargs
             )
             token_num, tokem_dim = model.lm_head.out_features, model.lm_head.in_features
@@ -188,14 +438,15 @@ def load_pretrained_model_diff(
                 cfg_pretrained = AutoConfig.from_pretrained(
                     model_path, trust_remote_code=True, local_files_only=_local
                 )
-                model = LlavaMPTForCausalLM.from_pretrained(
+                model = _llava_mpt_model_cls().from_pretrained(
                     model_base, low_cpu_mem_usage=True, config=cfg_pretrained, **kwargs
                 )
             else:
                 tokenizer = AutoTokenizer.from_pretrained(model_base, use_fast=False)
                 _local = os.path.isdir(os.path.expanduser(model_path))
                 cfg_pretrained = AutoConfig.from_pretrained(model_path, local_files_only=_local)
-                model = LlavaLlamaForCausalLMFastVDiff.from_pretrained(
+                cfg_pretrained = _patch_convllava_vision_tower_path(backbone_spec, cfg_pretrained, model_path)
+                model = _llava_llama_diff_model_cls().from_pretrained(
                     model_base, low_cpu_mem_usage=True, config=cfg_pretrained, **kwargs
                 )
 
@@ -205,11 +456,17 @@ def load_pretrained_model_diff(
         else:
             if "mpt" in model_name.lower():
                 tokenizer = AutoTokenizer.from_pretrained(model_path, use_fast=True)
-                model = LlavaMPTForCausalLM.from_pretrained(model_path, low_cpu_mem_usage=True, **kwargs)
+                model = _llava_mpt_model_cls().from_pretrained(model_path, low_cpu_mem_usage=True, **kwargs)
             else:
                 tokenizer = AutoTokenizer.from_pretrained(model_path, use_fast=False)
-                model = LlavaLlamaForCausalLMFastVDiff.from_pretrained(model_path, low_cpu_mem_usage=True, **kwargs)
+                _local = os.path.isdir(os.path.expanduser(model_path))
+                cfg_pretrained = AutoConfig.from_pretrained(model_path, local_files_only=_local)
+                cfg_pretrained = _patch_convllava_vision_tower_path(backbone_spec, cfg_pretrained, model_path)
+                model = _llava_llama_diff_model_cls().from_pretrained(
+                    model_path, low_cpu_mem_usage=True, config=cfg_pretrained, **kwargs
+                )
     else:
+        _validate_external_backbone_checkpoint(backbone_spec, model_path)
         if model_base is not None:
             from peft import PeftModel
 
@@ -250,6 +507,8 @@ def load_pretrained_model_diff(
                     "was found on the loaded model. Use the official backbone package and expose "
                     "a decoder with layers/embed_tokens/norm, or add a new adapter file."
                 )
+            _, patch_llama_like_model_fastv_diff = _llama_diff_patchers()
+            schedule_ref_image_len = getattr(backbone_spec, "prune_schedule_ref_image_len", None)
             patch_llama_like_model_fastv_diff(
                 decoder,
                 fastv_k=fastv_k,
@@ -264,21 +523,21 @@ def load_pretrained_model_diff(
                 fastv_diff_stage2_layer_offset=fastv_diff_stage2_layer_offset,
                 fastv_diff_stage2_diversity_gamma=fastv_diff_stage2_diversity_gamma,
                 fastv_prune_schedule=backbone_prune_schedule,
+                fastv_prune_schedule_ref_image_len=schedule_ref_image_len,
             )
             print(
                 f"[FastV+diff] external backbone preset={backbone_spec.name}, decoder={decoder_path}, "
                 f"image_len={fastv_image_len}, keep_tokens={keep_tokens}, schedule={backbone_prune_schedule}"
+                + (
+                    f", schedule_ref_image_len={schedule_ref_image_len} (runtime ratio scale)"
+                    if schedule_ref_image_len is not None
+                    else ""
+                )
             )
 
     image_processor = None
-    if backbone_spec is not None:
-        try:
-            image_processor = transformers.AutoProcessor.from_pretrained(model_path, trust_remote_code=True)
-        except Exception as exc:
-            warnings.warn(
-                f"Could not load AutoProcessor for backbone preset '{backbone_spec.name}' from {model_path}: {exc}. "
-                "Pass a compatible processor or use the official backbone eval entry if image preprocessing fails."
-            )
+    if backbone_spec is not None and not use_native_llava_loader:
+        image_processor = transformers.AutoProcessor.from_pretrained(model_path, trust_remote_code=True)
 
     if use_native_llava_loader:
         mm_use_im_start_end = getattr(model.config, "mm_use_im_start_end", False)
@@ -297,6 +556,10 @@ def load_pretrained_model_diff(
 
         if "mpt" not in model_name.lower():
             backbone_prune_schedule, keep_tokens = _build_backbone_schedule()
+            configure_llama_fastv_diff, _ = _llama_diff_patchers()
+            schedule_ref_image_len = (
+                getattr(backbone_spec, "prune_schedule_ref_image_len", None) if backbone_spec is not None else None
+            )
             configure_llama_fastv_diff(
                 model.model,
                 fastv_k=fastv_k,
@@ -311,6 +574,7 @@ def load_pretrained_model_diff(
                 fastv_diff_stage2_layer_offset=fastv_diff_stage2_layer_offset,
                 fastv_diff_stage2_diversity_gamma=fastv_diff_stage2_diversity_gamma,
                 fastv_prune_schedule=backbone_prune_schedule,
+                fastv_prune_schedule_ref_image_len=schedule_ref_image_len,
             )
             print(
                 f"[FastV+diff] enabled: k={fastv_k}, r={fastv_r}, sys_len={fastv_sys_len}, "

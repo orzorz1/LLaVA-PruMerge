@@ -26,6 +26,8 @@ STAGE2_LAYER_OFFSET="${FASTV_DIFF_STAGE2_LAYER_OFFSET:-2}"
 STAGE2_DIVERSITY_GAMMA="${FASTV_DIFF_STAGE2_DIVERSITY_GAMMA:-3.00}"
 FASTV_ROPE_POSITIONS="${FASTV_ROPE_POSITIONS:-absolute}"
 FASTV_ROPE_TABLE_LEN="${FASTV_ROPE_TABLE_LEN:-1000}"
+FASTV_PRUNE_LAYERS="${FASTV_PRUNE_LAYERS:-}"
+FASTV_PRUNE_SCHEDULE="${FASTV_PRUNE_SCHEDULE:-}"
 
 mkdir -p "$(dirname "$MERGED_JSONL")" "$PART_DIR" "playground/data/eval/mmbench/answers_upload/${SPLIT}"
 rm -f "$PART_DIR"/part_*.jsonl
@@ -51,6 +53,10 @@ fi
 
 _mb=()
 [[ -n "$MODEL_BASE" ]] && _mb=(--model-base "$MODEL_BASE")
+_prune_layers=()
+[[ -n "$FASTV_PRUNE_LAYERS" ]] && _prune_layers=(--fastv-prune-layers "$FASTV_PRUNE_LAYERS")
+_prune_schedule=()
+[[ -n "$FASTV_PRUNE_SCHEDULE" ]] && _prune_schedule=(--fastv-prune-schedule "$FASTV_PRUNE_SCHEDULE")
 
 for i in $(seq 0 $((NUM_GPUS - 1))); do
   if [[ -n "$GPU_IDS" ]]; then
@@ -71,6 +77,8 @@ for i in $(seq 0 $((NUM_GPUS - 1))); do
     --fastv-r "${FASTV_R}" \
     --fastv-sys-len "${FASTV_SYS_LEN}" \
     --fastv-image-len "${FASTV_IMAGE_LEN}" \
+    "${_prune_layers[@]}" \
+    "${_prune_schedule[@]}" \
     --fastv-rope-positions-after-prune "${FASTV_ROPE_POSITIONS}" \
     --fastv-rope-table-len "${FASTV_ROPE_TABLE_LEN}" \
     --fastv-diff-lambda-tt "${LAMBDA_TT}" \

@@ -13,6 +13,11 @@ QWEN25_VL_DIFF_SPEC = DiffBackboneSpec(
     keep_tokens=(512, 384, 256),
     default_conv_mode="processor_chat_template",
     model_source="Qwen/Qwen2.5-VL-7B-Instruct",
+    prune_schedules={
+        256: ((2, 506), (5, 189), (13, 103)),
+        384: ((2, 420), (5, 300)),
+        512: ((2, 641), (5, 427)),
+    },
     notes="SparseVLM+ Table 4 uses 1008x1008 inputs, which produce 1296 visual tokens.",
 )
 

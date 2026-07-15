@@ -11,6 +11,7 @@ from transformers import AutoConfig, AutoModelForCausalLM, LlamaConfig, LlamaFor
 
 from transformers.modeling_outputs import CausalLMOutputWithPast
 
+from llava.constants import IMAGE_TOKEN_INDEX
 from ..llava_arch import LlavaMetaModel, LlavaMetaForCausalLM
 from .llama_model_diff import LlamaModelFastVDiff
 from .llava_llama import LlavaConfig
@@ -38,6 +39,13 @@ class LlavaLlamaForCausalLMFastVDiff(LlamaForCausalLM, LlavaMetaForCausalLM):
     def get_model(self):
         return self.model
 
+    def _record_fastv_image_start(self, input_ids):
+        if input_ids is None:
+            return
+        image_positions = torch.where(input_ids[0] == IMAGE_TOKEN_INDEX)[0]
+        if image_positions.numel() > 0:
+            self.model._fastv_runtime_image_start = int(image_positions[0].item())
+
     def encode_images(self, images):
         """Track how many visual tokens were inserted (PruMerge may output << 576)."""
         image_features = LlavaMetaForCausalLM.encode_images(self, images)
@@ -61,9 +69,12 @@ class LlavaLlamaForCausalLMFastVDiff(LlamaForCausalLM, LlavaMetaForCausalLM):
         output_hidden_states: Optional[bool] = None,
         images: Optional[torch.FloatTensor] = None,
         return_dict: Optional[bool] = None,
+        cache_position: Optional[torch.LongTensor] = None,
+        **kwargs,
     ) -> Union[Tuple, CausalLMOutputWithPast]:
 
         if inputs_embeds is None:
+            self._record_fastv_image_start(input_ids)
             (
                 input_ids,
                 position_ids,
@@ -80,7 +91,7 @@ class LlavaLlamaForCausalLMFastVDiff(LlamaForCausalLM, LlavaMetaForCausalLM):
                 images,
             )
 
-        return super().forward(
+        forward_kwargs = dict(
             input_ids=input_ids,
             attention_mask=attention_mask,
             position_ids=position_ids,
@@ -91,7 +102,11 @@ class LlavaLlamaForCausalLMFastVDiff(LlamaForCausalLM, LlavaMetaForCausalLM):
             output_attentions=output_attentions,
             output_hidden_states=output_hidden_states,
             return_dict=return_dict,
+            **kwargs,
         )
+        if cache_position is not None:
+            forward_kwargs["cache_position"] = cache_position
+        return super().forward(**forward_kwargs)
 
     def prepare_inputs_for_generation(self, input_ids, past_key_values=None, inputs_embeds=None, **kwargs):
         images = kwargs.pop("images", None)

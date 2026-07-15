@@ -179,6 +179,8 @@ def eval_model(args):
         fastv_diff_lambda_tt=args.fastv_diff_lambda_tt,
         fastv_diff_stage2_layer_offset=args.fastv_diff_stage2_layer_offset,
         fastv_diff_stage2_diversity_gamma=args.fastv_diff_stage2_diversity_gamma,
+        fastv_prune_layers=args.fastv_prune_layers,
+        fastv_prune_schedule=args.fastv_prune_schedule,
     )
 
     conv_mode = args.conv_mode
@@ -238,6 +240,8 @@ if __name__ == "__main__":
     parser.add_argument("--fastv-diff-lambda-tt", type=float, default=1.0)
     parser.add_argument("--fastv-diff-stage2-layer-offset", type=int, default=2)
     parser.add_argument("--fastv-diff-stage2-diversity-gamma", type=float, default=0.20)
+    parser.add_argument("--fastv-prune-layers", type=str, default=None, help="Optional N-stage prune layers, e.g. '2,5' or '2,5,9,13'.")
+    parser.add_argument("--fastv-prune-schedule", type=str, default=None, help="Explicit N-stage schedule, e.g. '2:420,5:300' or '2:700,5:500,9:350,13:200'.")
     args = parser.parse_args()
 
     eval_model(args)

@@ -1,7 +1,7 @@
 """Generic Hugging Face multimodal eval entry with FastV + diff patching.
 
 This path is for SparseVLM+ backbones that use an ``AutoProcessor`` chat
-template, such as Qwen2.5-VL and HF-packaged LLaVA-OneVision.  It reuses
+template, such as Qwen2.5-VL or a Transformers-native converted checkpoint. It reuses
 ``builder_diff.load_pretrained_model_diff`` so the decoder is patched with the
 same diff pruning logic as the LLaVA-1.5 path.
 """
@@ -10,6 +10,7 @@ import argparse
 import json
 import math
 import os
+import re
 
 import shortuuid
 import torch
@@ -17,8 +18,19 @@ from PIL import Image
 from torch.utils.data import DataLoader, Dataset
 from tqdm import tqdm
 
+if not hasattr(torch, "compiler"):
+    class _TorchCompilerCompat:
+        @staticmethod
+        def disable(fn=None, *args, **kwargs):
+            if fn is None:
+                return lambda inner_fn: inner_fn
+            return fn
+
+    torch.compiler = _TorchCompilerCompat()
+
 from llava.mm_utils import get_model_name_from_path
 from llava.model.builder_diff import load_pretrained_model_diff
+from llava.model.language_model.backbone_diff_common import get_all_diff_backbone_specs, resolve_backbone_spec
 from llava.utils import disable_torch_init
 
 
@@ -40,6 +52,164 @@ def _decode(processor, tokenizer, output_ids, prompt_len: int) -> str:
     decoder = processor if hasattr(processor, "batch_decode") else tokenizer
     text = decoder.batch_decode(generated, skip_special_tokens=True)[0]
     return text.strip()
+
+
+def _strip_existing_short_answer_suffix(text: str) -> str:
+    suffixes = (
+        "Answer the question using a single word or phrase.",
+        "Answer with a single word or short phrase.",
+        "Answer with the option's letter from the given choices directly.",
+        "Answer with exactly one uppercase option letter from the choices. "
+        "Do not output words, punctuation, explanations, or extra lines.",
+    )
+    out = text.strip()
+    changed = True
+    while changed:
+        changed = False
+        for suffix in suffixes:
+            if out.endswith(suffix):
+                out = out[: -len(suffix)].rstrip()
+                changed = True
+    return out
+
+
+def apply_prompt_style(question_text: str, style: str) -> str:
+    style = (style or "default").lower()
+    if style == "default":
+        return question_text
+
+    question = _strip_existing_short_answer_suffix(question_text)
+    if style == "gqa_strict":
+        return f"{question}\nAnswer with a short answer only."
+    if style == "gqa_concise":
+        return (
+            f"{question}\n"
+            "Answer with a single word or short phrase. For yes/no questions, answer only yes or no."
+        )
+    if style == "choice_strict":
+        return (
+            f"{question}\n"
+            "Answer with exactly one uppercase option letter from the choices. "
+            "Do not output words, punctuation, explanations, or extra lines."
+        )
+    # lmms-eval / VLMEvalKit-style MCQ suffix (preferred for MMStar).
+    if style in ("choice_letter", "mmstar"):
+        return f"{question}\nAnswer with the option's letter from the given choices directly."
+    raise ValueError(f"Unknown prompt style: {style}")
+
+
+def extract_choice_letter(text: str) -> str:
+    text = str(text or "").strip()
+    if not text:
+        return text
+
+    first = text.splitlines()[0].strip()
+    match = re.match(r"^\s*[\(\[]?([A-Ha-h])[\)\].:\s]*", first)
+    if match:
+        return match.group(1).upper()
+
+    match = re.search(r"(?:answer|option|choice)\s*(?:is|:)?\s*[\(\[]?([A-Ha-h])\b", text, flags=re.IGNORECASE)
+    if match:
+        return match.group(1).upper()
+
+    match = re.search(r"\b([A-Ha-h])\b", text)
+    if match:
+        return match.group(1).upper()
+    return text
+
+
+def _find_fastv_decoder(model):
+    candidates = (
+        "model",
+        "language_model.model",
+        "language_model",
+        "model.language_model.model",
+        "model.language_model",
+        "llm.model",
+        "llm",
+    )
+    for path in candidates:
+        obj = model
+        ok = True
+        for part in path.split("."):
+            if not hasattr(obj, part):
+                ok = False
+                break
+            obj = getattr(obj, part)
+        if ok and hasattr(obj, "layers") and hasattr(obj, "embed_tokens"):
+            return obj
+    return None
+
+
+def _tokenizer_from_processor(processor, tokenizer):
+    return getattr(processor, "tokenizer", None) or tokenizer
+
+
+def _candidate_image_token_ids(model, processor, tokenizer):
+    ids = []
+    for obj in (getattr(model, "config", None), getattr(getattr(model, "config", None), "text_config", None)):
+        if obj is None:
+            continue
+        for name in ("image_token_id", "image_token_index", "image_token"):
+            value = getattr(obj, name, None)
+            if isinstance(value, int):
+                ids.append(value)
+
+    tok = _tokenizer_from_processor(processor, tokenizer)
+    if tok is not None:
+        for token in (
+            "<image>",
+            "<|image_pad|>",
+            "<|vision_start|>",
+            "<|vision_end|>",
+            "<im_patch>",
+            "<image_patch>",
+        ):
+            try:
+                value = tok.convert_tokens_to_ids(token)
+            except Exception:
+                value = None
+            if isinstance(value, int) and value >= 0 and value != getattr(tok, "unk_token_id", None):
+                ids.append(value)
+    return sorted(set(ids))
+
+
+def _infer_image_span_from_inputs(inputs, model, processor, tokenizer):
+    input_ids = inputs.get("input_ids") if hasattr(inputs, "get") else getattr(inputs, "input_ids", None)
+    if input_ids is None:
+        return None
+    ids = input_ids[0].detach().cpu()
+    best = None
+    for token_id in _candidate_image_token_ids(model, processor, tokenizer):
+        positions = (ids == int(token_id)).nonzero(as_tuple=False).flatten()
+        if positions.numel() == 0:
+            continue
+        start = int(positions.min().item())
+        end = int(positions.max().item()) + 1
+        count = int(positions.numel())
+        candidate = (count, start, end)
+        if best is None or candidate[0] > best[0]:
+            best = candidate
+
+    if best is None:
+        return None
+    count, start, end = best
+    # For the single-image benchmarks used here, image tokens are expected to be
+    # one contiguous span. If special separators create small gaps, the span is
+    # still safer than using a hard-coded SYS_LEN.
+    return start, max(count, end - start)
+
+
+def _set_runtime_fastv_span(model, processor, tokenizer, inputs):
+    decoder = _find_fastv_decoder(model)
+    if decoder is None:
+        return
+    span = _infer_image_span_from_inputs(inputs, model, processor, tokenizer)
+    if span is None:
+        return
+    image_start, image_len = span
+    decoder._fastv_runtime_image_start = int(image_start)
+    decoder._fastv_runtime_n_image = int(image_len)
 
 
 def split_list(lst, n):
@@ -75,7 +245,69 @@ def _collate(batch):
     return batch[0]
 
 
+def _configure_processor_pixels(processor, min_pixels=None, max_pixels=None):
+    image_processor = getattr(processor, "image_processor", None)
+    target = image_processor if image_processor is not None else processor
+    if min_pixels is not None and hasattr(target, "min_pixels"):
+        target.min_pixels = int(min_pixels)
+    if max_pixels is not None and hasattr(target, "max_pixels"):
+        target.max_pixels = int(max_pixels)
+
+
+def _processor_pixel_kwargs(processor):
+    image_processor = getattr(processor, "image_processor", None)
+    target = image_processor if image_processor is not None else processor
+    kwargs = {}
+    for name in ("min_pixels", "max_pixels"):
+        value = getattr(target, name, None)
+        if value is not None:
+            kwargs[name] = int(value)
+    return kwargs
+
+
+def _processor_has_chat_template(processor) -> bool:
+    if getattr(processor, "chat_template", None):
+        return True
+    tokenizer = getattr(processor, "tokenizer", None)
+    return bool(getattr(tokenizer, "chat_template", None))
+
+
+def _processor_min_image_edge(processor) -> int:
+    image_processor = getattr(processor, "image_processor", None)
+    target = image_processor if image_processor is not None else processor
+    patch_size = getattr(target, "patch_size", None)
+    merge_size = getattr(target, "merge_size", None)
+    if isinstance(patch_size, int) and isinstance(merge_size, int):
+        return max(1, patch_size * merge_size + 1)
+    if "qwen" in target.__class__.__name__.lower():
+        return 29
+    return 1
+
+
+def _pad_tiny_image_for_processor(processor, image: Image.Image) -> Image.Image:
+    min_edge = _processor_min_image_edge(processor)
+    width, height = image.size
+    if width >= min_edge and height >= min_edge:
+        return image
+
+    new_width = max(width, min_edge)
+    new_height = max(height, min_edge)
+    padded = Image.new("RGB", (new_width, new_height), (255, 255, 255))
+    padded.paste(image, ((new_width - width) // 2, (new_height - height) // 2))
+    return padded
+
+
 def build_processor_inputs(processor, question_text: str, image: Image.Image, device: torch.device):
+    if not hasattr(processor, "apply_chat_template") or not _processor_has_chat_template(processor):
+        raise RuntimeError(
+            "The HF diff eval entry requires a real processor/tokenizer chat_template. "
+            "Do not build a manual '<image> + text' prompt here; that would hide a wrong model/processor pair. "
+            "For LLaVA-OneVision, use llava-hf/llava-onevision-qwen2-7b-ov-hf with this runner, "
+            "or add a dedicated LLaVA-NeXT llava_qwen adapter for the original lmms-lab checkpoint."
+        )
+
+    image = _pad_tiny_image_for_processor(processor, image)
+
     messages = [
         {
             "role": "user",
@@ -86,22 +318,19 @@ def build_processor_inputs(processor, question_text: str, image: Image.Image, de
         }
     ]
 
-    if hasattr(processor, "apply_chat_template"):
-        try:
-            inputs = processor.apply_chat_template(
-                messages,
-                add_generation_prompt=True,
-                tokenize=True,
-                return_dict=True,
-                return_tensors="pt",
-            )
-            return _move_inputs(inputs, device)
-        except Exception:
-            text = processor.apply_chat_template(messages, add_generation_prompt=True, tokenize=False)
-            inputs = processor(text=[text], images=[image], padding=True, return_tensors="pt")
-            return _move_inputs(inputs, device)
-
-    inputs = processor(text=[question_text], images=[image], padding=True, return_tensors="pt")
+    try:
+        inputs = processor.apply_chat_template(
+            messages,
+            add_generation_prompt=True,
+            tokenize=True,
+            return_dict=True,
+            return_tensors="pt",
+        )
+    except Exception as exc:
+        raise RuntimeError(
+            "Failed to build multimodal inputs from the processor chat_template. "
+            "This runner stops here; fix the processor/model pair."
+        ) from exc
     return _move_inputs(inputs, device)
 
 
@@ -110,6 +339,19 @@ def eval_model(args):
 
     model_path = os.path.expanduser(args.model_path)
     model_name = get_model_name_from_path(model_path)
+    backbone_spec = resolve_backbone_spec(model_name, get_all_diff_backbone_specs())
+    if backbone_spec is not None and backbone_spec.name == "convllava-7b":
+        raise RuntimeError(
+            "ConvLLaVA must use the native LLaVA diff eval entry, not the Hugging Face AutoProcessor runner. "
+            "Use llava.eval.model_vqa_loader_diff or scripts/eval_diff/native_jsonl_parallel.sh."
+        )
+    if backbone_spec is not None and backbone_spec.name == "cambrian-1-13b":
+        raise RuntimeError(
+            "Cambrian-1 must use the native LLaVA-style diff eval entry, not the Hugging Face chat_template runner. "
+            "Use llava.eval.model_vqa_loader_diff via scripts/eval_diff/native_jsonl_parallel.sh "
+            "(cambrian.sh defaults to that runner)."
+        )
+
     tokenizer, model, processor, _context_len = load_pretrained_model_diff(
         model_path,
         args.model_base,
@@ -127,9 +369,12 @@ def eval_model(args):
         fastv_diff_lambda_tt=args.fastv_diff_lambda_tt,
         fastv_diff_stage2_layer_offset=args.fastv_diff_stage2_layer_offset,
         fastv_diff_stage2_diversity_gamma=args.fastv_diff_stage2_diversity_gamma,
+        fastv_prune_layers=args.fastv_prune_layers,
+        fastv_prune_schedule=args.fastv_prune_schedule,
     )
     if processor is None:
         raise RuntimeError("This eval entry requires an AutoProcessor-compatible backbone.")
+    _configure_processor_pixels(processor, min_pixels=args.processor_min_pixels, max_pixels=args.processor_max_pixels)
 
     device = _model_device(model)
     questions = [json.loads(line) for line in open(os.path.expanduser(args.question_file), "r", encoding="utf-8")]
@@ -141,7 +386,9 @@ def eval_model(args):
     os.makedirs(os.path.dirname(answers_file) or ".", exist_ok=True)
     with open(answers_file, "w", encoding="utf-8") as out:
         for row, image in tqdm(loader, total=len(dataset)):
-            inputs = build_processor_inputs(processor, row["text"], image, device)
+            prompt_text = apply_prompt_style(row["text"], args.prompt_style)
+            inputs = build_processor_inputs(processor, prompt_text, image, device)
+            _set_runtime_fastv_span(model, processor, tokenizer, inputs)
             input_len = int(inputs["input_ids"].shape[-1])
             with torch.inference_mode():
                 output_ids = model.generate(
@@ -154,11 +401,13 @@ def eval_model(args):
                     use_cache=False,
                 )
             text = _decode(processor, tokenizer, output_ids, input_len)
+            if args.prompt_style in ("choice_strict", "choice_letter", "mmstar"):
+                text = extract_choice_letter(text)
             out.write(
                 json.dumps(
                     {
                         "question_id": row["question_id"],
-                        "prompt": row["text"],
+                        "prompt": prompt_text,
                         "text": text,
                         "answer_id": shortuuid.uuid(),
                         "model_id": model_name + "-hf-fastv-diff",
@@ -173,6 +422,7 @@ def eval_model(args):
                             "fastv_diff_lambda_tt": args.fastv_diff_lambda_tt,
                             "fastv_diff_stage2_layer_offset": args.fastv_diff_stage2_layer_offset,
                             "fastv_diff_stage2_diversity_gamma": args.fastv_diff_stage2_diversity_gamma,
+                            "fastv_prune_layers": args.fastv_prune_layers,
                         },
                     },
                     ensure_ascii=False,
@@ -208,4 +458,16 @@ if __name__ == "__main__":
     parser.add_argument("--fastv-diff-lambda-tt", type=float, default=1.0)
     parser.add_argument("--fastv-diff-stage2-layer-offset", type=int, default=2)
     parser.add_argument("--fastv-diff-stage2-diversity-gamma", type=float, default=0.20)
+    parser.add_argument("--fastv-prune-layers", type=str, default=None, help="Optional N-stage prune layers, e.g. '2,5' or '2,5,9,13'.")
+    parser.add_argument("--fastv-prune-schedule", type=str, default=None, help="Explicit N-stage schedule, e.g. '2:420,5:300' or '2:700,5:500,9:350,13:200'.")
+    parser.add_argument("--processor-min-pixels", type=int, default=None)
+    parser.add_argument("--processor-max-pixels", type=int, default=None)
+    parser.add_argument(
+        "--prompt-style",
+        type=str,
+        default="default",
+        choices=("default", "gqa_concise", "gqa_strict", "choice_strict", "choice_letter", "mmstar"),
+        help="Optional runtime prompt rewrite. choice_letter/mmstar use the lmms-eval MCQ suffix; "
+        "choice_strict forces a single uppercase letter only.",
+    )
     eval_model(parser.parse_args())

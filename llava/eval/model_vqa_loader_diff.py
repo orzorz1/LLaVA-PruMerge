@@ -119,6 +119,8 @@ def eval_model(args):
         fastv_diff_lambda_tt=args.fastv_diff_lambda_tt,
         fastv_diff_stage2_layer_offset=args.fastv_diff_stage2_layer_offset,
         fastv_diff_stage2_diversity_gamma=args.fastv_diff_stage2_diversity_gamma,
+        fastv_prune_layers=args.fastv_prune_layers,
+        fastv_prune_schedule=args.fastv_prune_schedule,
     )
     infer_device = _llava_lm_device(model)
     infer_dtype = getattr(model, "dtype", torch.float16)
@@ -189,6 +191,7 @@ def eval_model(args):
                         "fastv_diff_lambda_tt": args.fastv_diff_lambda_tt,
                         "fastv_diff_stage2_layer_offset": args.fastv_diff_stage2_layer_offset,
                         "fastv_diff_stage2_diversity_gamma": args.fastv_diff_stage2_diversity_gamma,
+                        "fastv_prune_layers": args.fastv_prune_layers,
                     },
                 }
             )
@@ -262,6 +265,13 @@ if __name__ == "__main__":
         default=0.20,
         help="diversity-aware greedy 的去重惩罚强度；当前第一、第二阶段共用。",
     )
+    parser.add_argument(
+        "--fastv-prune-layers",
+        type=str,
+        default=None,
+        help="可选 N 阶段剪枝层覆盖，例如 '2,5' 或 '2,5,9,13'。若不设置，则使用模型 preset 或默认 FastV schedule。",
+    )
+    parser.add_argument("--fastv-prune-schedule", type=str, default=None, help="显式 N 阶段 schedule，例如 '2:420,5:300' 或 '2:700,5:500,9:350,13:200'。")
     args = parser.parse_args()
 
     eval_model(args)
