@@ -9,6 +9,8 @@ Use ``model.generate(..., use_cache=False)`` — KV cache is incompatible with i
 """
 
 from typing import List, Optional, Tuple, Union
+import inspect
+import os
 import types
 
 import torch
@@ -16,9 +18,390 @@ import torch
 from transformers.modeling_outputs import BaseModelOutputWithPast
 from transformers.models.llama.modeling_llama import LlamaModel, logger
 
+from llava.constants import IMAGE_TOKEN_INDEX
+
 from .fastv_diff import fastv_image_topk_indices_diverse
 
-# 三阶段剪枝：在 layer 执行完成后剪枝（layer 从 0 计数）
+# SparseVLM+ §4.3 priority heads：打分时只平均"文本→视觉注意力质量" top-K 的头。
+# 0（默认）= 关闭，保持原全头平均行为；官方 SparseVLM+ 用 14。
+_FASTV_PRIORITY_HEADS_K = int(os.environ.get("FASTV_PRIORITY_HEADS_K", "0") or 0)
+# SparseVLM+ §4.2 注意力引力修正：softmax 注意力除以纯 RoPE 位置核，消除
+# "视觉 token 越靠近文本注意力越虚高"的位置偏置。0（默认）= 关闭。
+_FASTV_GRAVITY_CORRECTION = os.environ.get("FASTV_GRAVITY_CORRECTION", "0").strip() == "1"
+
+
+def _fastv_rotate_half(x: torch.Tensor) -> torch.Tensor:
+    half = x.shape[-1] // 2
+    return torch.cat((-x[..., half:], x[..., :half]), dim=-1)
+
+
+def _fastv_rope_gravity_kernel(model, hidden_states, position_ids):
+    """SparseVLM+ §4.2: positional attention kernel of all-ones q/k under RoPE.
+
+    Mirrors the official code (ones q/k → apply RoPE → q @ k^T / sqrt(d)). The
+    kernel is identical across heads (all-ones inputs share cos/sin), so a
+    single [L, L] matrix is returned. None when rotary embeddings cannot be
+    resolved; callers then skip the correction.
+    """
+    pos_emb = _compute_llama_position_embeddings(model, hidden_states, position_ids)
+    if pos_emb is None:
+        if not getattr(model, "_fastv_warned_gravity_no_rope", False):
+            print("[FastV+diff][WARN] gravity correction enabled but rotary embeddings unavailable; skipping.")
+            model._fastv_warned_gravity_no_rope = True
+        return None
+    cos, sin = pos_emb
+    cos = cos.to(dtype=torch.float32)
+    sin = sin.to(dtype=torch.float32)
+    if cos.dim() == 2:  # [L, D] -> [1, L, D]
+        cos = cos.unsqueeze(0)
+        sin = sin.unsqueeze(0)
+    head_dim = int(cos.shape[-1])
+    ones = torch.ones(
+        (1, cos.shape[-2], head_dim), device=cos.device, dtype=torch.float32
+    )
+    q_rot = ones * cos[:1] + _fastv_rotate_half(ones) * sin[:1]
+    kernel = (q_rot[0] @ q_rot[0].transpose(0, 1)) / (head_dim ** 0.5)  # [L, L]
+    return kernel
+
+
+def _fastv_scoring_head_mean(
+    attn_weights: torch.Tensor, sys_len: int, n_img: int, gravity_kernel: torch.Tensor | None = None
+) -> torch.Tensor:
+    """Reduce per-head attention [B, H, L, L] to the [L, L] scoring matrix.
+
+    With ``gravity_kernel`` set (SparseVLM+ §4.2), the head-mean scoring matrix
+    is divided by the pure-RoPE positional kernel (equivalent to the official
+    per-head ``attn_logits / rope_weights`` since the kernel is head-identical
+    and division is linear), but only after heads are reduced -- so the fp32
+    work is a single [L, L] op rather than an [H, L, L] copy.
+
+    With FASTV_PRIORITY_HEADS_K > 0, follows SparseVLM+ §4.3
+    (``select_attn_head_by_sum``): rank heads by total text→visual attention
+    mass and average only the top-K. Rows are all tokens after the visual
+    block (the official code uses §3.2 rater rows; without raters the full
+    text segment is the natural fallback). Otherwise averages all heads,
+    which is exactly the pre-existing behavior.
+    """
+    attn = attn_weights[0]  # [H, L, L]; FastV scoring assumes batch size 1
+    # Head selection runs on the raw (pre-gravity) attention, matching the
+    # official select_attn_head_by_sum, and reduces H before any fp32 work.
+    k = _FASTV_PRIORITY_HEADS_K
+    seq_len = int(attn.shape[-1])
+    img_start = max(0, min(int(sys_len), seq_len))
+    img_end = max(img_start, min(img_start + int(n_img), seq_len))
+    if 0 < k < int(attn.shape[0]) and img_start < img_end < seq_len:
+        head_mass = attn[:, img_end:, img_start:img_end].sum(dim=(1, 2))
+        top_heads = head_mass.topk(k).indices
+        attn = attn.index_select(0, top_heads)
+    scores = attn.mean(dim=0)  # [L, L], reduce heads first to keep fp32 work tiny
+    if gravity_kernel is not None and gravity_kernel.shape[-1] == scores.shape[-1]:
+        # Dividing the head-mean by the (head-identical) kernel is exactly
+        # equivalent to per-head division: mean_h(a_h / K) == mean_h(a_h) / K.
+        # A single [L, L] op instead of an fp32 [H, L, L] copy -> ~H x less VRAM.
+        scores = scores.to(dtype=torch.float32) / gravity_kernel
+        # The ones-RoPE kernel can cross zero at some relative distances;
+        # neutralize the resulting inf/NaN entries instead of propagating them.
+        scores = torch.nan_to_num(scores, nan=0.0, posinf=0.0, neginf=0.0)
+    return scores
+
+
+def _past_key_values_has_content(past_key_values) -> bool:
+    """True only when KV cache actually contains tokens.
+
+    Newer transformers may pass an empty ``DynamicCache`` even with
+    ``use_cache=False``; treat that as no past so FastV prefill still runs.
+    """
+    if past_key_values is None:
+        return False
+    get_seq_length = getattr(past_key_values, "get_seq_length", None)
+    if callable(get_seq_length):
+        try:
+            return int(get_seq_length()) > 0
+        except Exception:
+            pass
+    if isinstance(past_key_values, (list, tuple)):
+        return len(past_key_values) > 0
+    return True
+
+
+def _apply_cambrian_sva_after_layer(
+    model,
+    layer_idx: int,
+    hidden_states: torch.Tensor,
+    vision_tower_aux_feature_list,
+    vision_tower_aux_attention_masks_list,
+    final_vision_feature_size,
+    global_context_feature,
+) -> torch.Tensor:
+    """Run Cambrian mid-layer Spatial Vision Aggregator if this layer is an SVA step.
+
+    FastV replaces ``CambrianLlamaModel.forward`` and would otherwise skip SVA,
+    leaving vision tokens as unrefined queries (often empty / degenerate answers).
+    After FastV has changed the image-token layout, callers should stop invoking this.
+    """
+    if vision_tower_aux_feature_list is None:
+        return hidden_states
+    if getattr(model.config, "connector_only", True):
+        return hidden_states
+    sampler_layers = getattr(model, "vision_sampler_layers", None)
+    if sampler_layers is None or len(sampler_layers) == 0:
+        return hidden_states
+
+    cross_layers_start_idx = int(model.config.start_of_vision_sampler_layers)
+    cross_index_step = int(model.config.stride_of_vision_sampler_layers)
+    cross_layers_start_idx_list = [
+        cross_layers_start_idx + cross_index * cross_index_step for cross_index in range(len(sampler_layers))
+    ]
+    if layer_idx not in cross_layers_start_idx_list:
+        return hidden_states
+
+    sampler = sampler_layers[(layer_idx - cross_layers_start_idx) // cross_index_step]
+    latent_query_start_idx = int(getattr(model, "_fastv_runtime_image_start", model.config.image_position))
+
+    if final_vision_feature_size is None:
+        image_token_len_per_side = int(model.config.image_token_len**0.5)
+        latent_query_newline_num = int(model.config.image_token_len) + image_token_len_per_side
+        latent_query_num = int(model.config.image_token_len)
+        if hidden_states.shape[1] < latent_query_start_idx + latent_query_newline_num:
+            return hidden_states
+        latent_query_with_newline = hidden_states[
+            :, latent_query_start_idx : latent_query_start_idx + latent_query_newline_num, :
+        ].clone()
+        bs = latent_query_with_newline.shape[0]
+        latent_query_with_newline = latent_query_with_newline.view(
+            bs, image_token_len_per_side, image_token_len_per_side + 1, -1
+        )
+        latent_query = latent_query_with_newline[:, :, :-1, :]
+        newline_embd = latent_query_with_newline[:, :, -1:, :]
+        vision_feats = [feat.to(latent_query.dtype) for feat in vision_tower_aux_feature_list]
+        latent_query = latent_query.view(bs * latent_query_num, 1, -1)
+        latent_query = sampler(
+            latent_query,
+            global_context_feature,
+            *vision_feats,
+            *vision_tower_aux_attention_masks_list,
+        )
+        latent_query = latent_query.view(bs, image_token_len_per_side, image_token_len_per_side, -1)
+        latent_query_with_newline = torch.cat([latent_query, newline_embd], 2).flatten(1, 2)
+        hidden_states = hidden_states.clone()
+        hidden_states[
+            :, latent_query_start_idx : latent_query_start_idx + latent_query_newline_num
+        ] = latent_query_with_newline
+        return hidden_states
+
+    bs = len(final_vision_feature_size)
+    latent_query_num_list = []
+    newline_embd_list = []
+    latent_query_list = []
+    for batch_i in range(bs):
+        cur_h, cur_w = final_vision_feature_size[batch_i]
+        cur_latent_query_newline_num = cur_h * (cur_w + 1)
+        if hidden_states.shape[1] < latent_query_start_idx + cur_latent_query_newline_num:
+            return hidden_states
+        cur_latent_query_with_newline = hidden_states[
+            batch_i : batch_i + 1,
+            latent_query_start_idx : latent_query_start_idx + cur_latent_query_newline_num,
+            :,
+        ].clone()
+        cur_latent_query_with_newline = cur_latent_query_with_newline.view(1, cur_h, cur_w + 1, -1)
+        cur_latent_query = cur_latent_query_with_newline[:, :, :-1, :]
+        cur_newline_embd = cur_latent_query_with_newline[:, :, -1:, :]
+        latent_query_num_list.append(cur_h * cur_w)
+        latent_query_list.append(cur_latent_query.contiguous().view(cur_h * cur_w, 1, -1))
+        newline_embd_list.append(cur_newline_embd)
+
+    latent_query = torch.cat(latent_query_list, 0)
+    vision_feats = [feat.to(latent_query.dtype) for feat in vision_tower_aux_feature_list]
+    latent_query = sampler(
+        latent_query,
+        global_context_feature,
+        *vision_feats,
+        *vision_tower_aux_attention_masks_list,
+    )
+    latent_query = torch.split(latent_query, latent_query_num_list, 0)
+    hidden_states = hidden_states.clone()
+    for batch_i in range(bs):
+        cur_h, cur_w = final_vision_feature_size[batch_i]
+        cur_latent_query = latent_query[batch_i].view(1, cur_h, cur_w, -1)
+        cur_newline_embd = newline_embd_list[batch_i]
+        cur_latent_query_newline_num = cur_h * (cur_w + 1)
+        cur_latent_query_with_newline = torch.cat([cur_latent_query, cur_newline_embd], 2).flatten(1, 2)
+        hidden_states[
+            batch_i : batch_i + 1,
+            latent_query_start_idx : latent_query_start_idx + cur_latent_query_newline_num,
+        ] = cur_latent_query_with_newline
+    return hidden_states
+
+
+def _apply_cambrian_subset_sva_after_layer(
+    model,
+    layer_idx: int,
+    hidden_states: torch.Tensor,
+    vision_tower_aux_feature_list,
+    vision_tower_aux_attention_masks_list,
+    final_vision_feature_size,
+    global_context_feature,
+    sys_length: int,
+    kept_patch_ids,
+    kept_patch_block_locals,
+):
+    """SVA refinement after pruning has shrunk the Cambrian visual block.
+
+    ``_apply_cambrian_sva_after_layer`` requires a full HxW patch grid, which no
+    longer exists once pruning drops patches. Here we rebuild a full-size latent
+    query (grid order), overwrite the surviving-patch rows with their current
+    hidden states, run the *unmodified* sampler (so its per-query indexing into
+    the vision features stays valid), then scatter only the surviving-patch
+    outputs back into the compacted block. Pruned rows are computed but dropped.
+
+    Returns ``(hidden_states, sva_ok)``. ``sva_ok`` is set False (and the update
+    skipped) whenever the layout cannot be safely reconstructed, so callers fall
+    back to the pre-fix behavior of skipping later SVA rather than corrupting it.
+    """
+    if vision_tower_aux_feature_list is None:
+        return hidden_states, True
+    if getattr(model.config, "connector_only", True):
+        return hidden_states, True
+    sampler_layers = getattr(model, "vision_sampler_layers", None)
+    if sampler_layers is None or len(sampler_layers) == 0:
+        return hidden_states, True
+
+    cross_layers_start_idx = int(model.config.start_of_vision_sampler_layers)
+    cross_index_step = int(model.config.stride_of_vision_sampler_layers)
+    cross_layers_start_idx_list = [
+        cross_layers_start_idx + cross_index * cross_index_step for cross_index in range(len(sampler_layers))
+    ]
+    if layer_idx not in cross_layers_start_idx_list:
+        return hidden_states, True
+
+    if kept_patch_ids is None or kept_patch_block_locals is None:
+        return hidden_states, False
+
+    # Cambrian's prepare_inputs always returns final_vision_feature_size (a
+    # per-sample (h, w) list, unpadded to the image aspect ratio) even for single
+    # images. The pruner tracks patch ids in that same HxW row-major space, so we
+    # size the rebuilt latent-query grid from it. FastV pruning itself only
+    # supports batch size 1; anything else falls back to skipping later SVA.
+    latent_query_num = int(model.config.image_token_len)  # square-grid fallback
+    if final_vision_feature_size is not None:
+        if len(final_vision_feature_size) != 1 or int(hidden_states.shape[0]) != 1:
+            if not getattr(model, "_fastv_warned_subset_sva_batched", False):
+                print(
+                    "[FastV+diff][WARN] Cambrian subset-SVA supports batch size 1 only; "
+                    "skipping SVA after pruning."
+                )
+                model._fastv_warned_subset_sva_batched = True
+            return hidden_states, False
+        cur_h, cur_w = final_vision_feature_size[0]
+        if int(cur_h) <= 0 or int(cur_w) <= 0:
+            return hidden_states, False
+        latent_query_num = int(cur_h) * int(cur_w)
+
+    sampler = sampler_layers[(layer_idx - cross_layers_start_idx) // cross_index_step]
+    image_start = int(sys_length)
+
+    device = hidden_states.device
+    kept_patch_ids = kept_patch_ids.to(device=device, dtype=torch.long)
+    kept_patch_block_locals = kept_patch_block_locals.to(device=device, dtype=torch.long)
+    n_kept = int(kept_patch_ids.numel())
+    if n_kept == 0 or int(kept_patch_block_locals.numel()) != n_kept:
+        return hidden_states, False
+
+    seq_len = int(hidden_states.shape[1])
+    kept_global = image_start + kept_patch_block_locals
+    if int(kept_global.max().item()) >= seq_len or int(kept_global.min().item()) < 0:
+        return hidden_states, False
+    if int(kept_patch_ids.max().item()) >= latent_query_num or int(kept_patch_ids.min().item()) < 0:
+        return hidden_states, False
+
+    bs = int(hidden_states.shape[0])
+    hidden_dim = int(hidden_states.shape[-1])
+
+    # Build full-size latent query (bs, 576, C). Surviving patches carry their
+    # current hidden state at their original grid id; pruned slots are zero
+    # placeholders whose sampler outputs we discard. Safe because the sampler is
+    # per-query cross-attention (query seq len == 1, no query<->query attention),
+    # so a zero placeholder row cannot leak into a surviving patch's output.
+    full_latent = hidden_states.new_zeros((bs, latent_query_num, hidden_dim))
+    survivor_hidden = hidden_states[:, kept_global, :]  # (bs, n_kept, C)
+    full_latent[:, kept_patch_ids, :] = survivor_hidden
+
+    latent_query = full_latent.view(bs * latent_query_num, 1, hidden_dim)
+    vision_feats = [feat.to(latent_query.dtype) for feat in vision_tower_aux_feature_list]
+    try:
+        refined = sampler(
+            latent_query,
+            global_context_feature,
+            *vision_feats,
+            *vision_tower_aux_attention_masks_list,
+        )
+    except Exception as exc:  # pragma: no cover - defensive: unexpected sampler contract
+        if not getattr(model, "_fastv_warned_subset_sva_error", False):
+            print(f"[FastV+diff][WARN] Cambrian subset-SVA sampler call failed ({exc}); skipping later SVA.")
+            model._fastv_warned_subset_sva_error = True
+        return hidden_states, False
+
+    refined = refined.view(bs, latent_query_num, hidden_dim)
+    hidden_states = hidden_states.clone()
+    hidden_states[:, kept_global, :] = refined[:, kept_patch_ids, :]
+    return hidden_states, True
+
+
+def _compute_llama_position_embeddings(model, hidden_states, position_ids):
+    rotary_emb = getattr(model, "rotary_emb", None)
+    if rotary_emb is None and hasattr(model, "layers") and len(model.layers) > 0:
+        rotary_emb = getattr(model.layers[0].self_attn, "rotary_emb", None)
+    if rotary_emb is None or position_ids is None:
+        return None
+    try:
+        return rotary_emb(hidden_states, position_ids)
+    except TypeError:
+        return rotary_emb(hidden_states, position_ids=position_ids)
+
+
+def _wrap_base_forward_with_position_embeddings(original_forward):
+    """Make older Cambrian-style Llama forwards work on transformers>=4.49.
+
+    Those forwards call decoder layers without ``position_embeddings``, but new
+    ``LlamaAttention`` requires ``(cos, sin)``.
+    """
+
+    def wrapped(self, *args, **kwargs):
+        original_layer_forwards = []
+
+        def _make_layer_forward(orig_fwd):
+            def layer_forward(hidden_states, *layer_args, **layer_kwargs):
+                if layer_kwargs.get("position_embeddings") is None:
+                    pos_ids = layer_kwargs.get("position_ids")
+                    if pos_ids is None:
+                        pos_ids = kwargs.get("position_ids")
+                    pos_emb = _compute_llama_position_embeddings(self, hidden_states, pos_ids)
+                    if pos_emb is not None:
+                        layer_kwargs["position_embeddings"] = pos_emb
+                return orig_fwd(hidden_states, *layer_args, **layer_kwargs)
+
+            return layer_forward
+
+        try:
+            for layer in getattr(self, "layers", []):
+                original_layer_forwards.append(layer.forward)
+                layer.forward = _make_layer_forward(layer.forward)
+            call_kwargs = kwargs
+            try:
+                sig = inspect.signature(original_forward)
+                if not any(p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()):
+                    allowed = {name for name in sig.parameters if name != "self"}
+                    call_kwargs = {k: v for k, v in kwargs.items() if k in allowed}
+            except (TypeError, ValueError):
+                pass
+            return original_forward(self, *args, **call_kwargs)
+        finally:
+            for layer, orig in zip(getattr(self, "layers", []), original_layer_forwards):
+                layer.forward = orig
+
+    return wrapped
+
+# 显式多阶段剪枝：在 layer 执行完成后剪枝（layer 从 0 计数）
 # key = 最终保留视觉 token 数；value = [(layer, target_keep), ...]
 # _FASTV_PRUNE_SCHEDULES = {
 #     20: [(2, 66), (6, 34), (15, 20)],
@@ -71,7 +454,10 @@ def patch_llama_rotary_emb_for_fastv(llama_inner: LlamaModel, rope_table_len: in
         return
     rope_table_len = int(rope_table_len)
     for layer in llama_inner.layers:
-        rope = layer.self_attn.rotary_emb
+        self_attn = getattr(layer, "self_attn", None)
+        rope = getattr(self_attn, "rotary_emb", None)
+        if rope is None:
+            continue
         if getattr(rope, "_fastv_rope_forward_patched", False):
             continue
         orig_forward = rope.forward
@@ -102,6 +488,13 @@ class LlamaModelFastVDiff(LlamaModel):
     """``LlamaModel`` + FastV inplace；剪枝分数见 ``fastv_diff``（可关 ``use_fastv_diff`` 退回原版注意力）。"""
 
     def __init__(self, config):
+        for name, value in (
+            ("attention_dropout", 0.0),
+            ("attention_bias", False),
+            ("mlp_bias", False),
+        ):
+            if not hasattr(config, name):
+                setattr(config, name, value)
         super().__init__(config)
         # Populated by ``configure_llama_fastv_diff`` after load; all off by default.
         self.use_fast_v = False
@@ -116,6 +509,27 @@ class LlamaModelFastVDiff(LlamaModel):
         self.fastv_diff_stage2_layer_offset = 2
         self.fastv_diff_stage2_diversity_gamma = 0.20
         self.fastv_prune_schedule = None
+        # When set (e.g. OneVision=729), scale schedule targets by n_img/ref_len.
+        self.fastv_prune_schedule_ref_image_len = None
+
+    def _call_base_llama_forward(self, **fwd_kwargs):
+        """Call the underlying LlamaModel forward.
+
+        For ``LlamaModelFastVDiff`` subclasses this is ``super().forward``.
+        For external backbones patched via ``patch_llama_like_model_fastv_diff``,
+        ``super()`` is invalid (instance is not a subtype of LlamaModelFastVDiff),
+        so we call the saved original unbound forward instead.
+        """
+        base_forward = getattr(self, "_fastv_base_forward", None)
+        if base_forward is not None:
+            try:
+                sig = inspect.signature(base_forward)
+                if not any(p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()):
+                    fwd_kwargs = {k: v for k, v in fwd_kwargs.items() if k in sig.parameters}
+            except (TypeError, ValueError):
+                pass
+            return base_forward(self, **fwd_kwargs)
+        return super().forward(**fwd_kwargs)
 
     def forward(
         self,
@@ -128,6 +542,8 @@ class LlamaModelFastVDiff(LlamaModel):
         output_attentions: Optional[bool] = None,
         output_hidden_states: Optional[bool] = None,
         return_dict: Optional[bool] = None,
+        cache_position: Optional[torch.LongTensor] = None,
+        **kwargs,
     ) -> Union[Tuple, BaseModelOutputWithPast]:
         user_output_attentions = output_attentions
 
@@ -141,8 +557,9 @@ class LlamaModelFastVDiff(LlamaModel):
 
         use_fastv = getattr(self, "use_fast_v", False) and getattr(self, "fast_v_inplace", True)
 
-        if not use_fastv or past_key_values is not None:
-            return super().forward(
+        if not use_fastv or _past_key_values_has_content(past_key_values):
+            return LlamaModelFastVDiff._call_base_llama_forward(
+                self,
                 input_ids=input_ids,
                 attention_mask=attention_mask,
                 position_ids=position_ids,
@@ -152,20 +569,26 @@ class LlamaModelFastVDiff(LlamaModel):
                 output_attentions=output_attentions,
                 output_hidden_states=output_hidden_states,
                 return_dict=return_dict,
+                cache_position=cache_position,
+                **kwargs,
             )
 
+        # Prefill FastV path: empty DynamicCache must not be indexed like a legacy list.
+        past_key_values = None
         if use_cache:
             msg = (
                 "FastV inplace pruning is not compatible with use_cache=True. "
-                "For correct results use model.generate(..., use_cache=False)."
+                "Forcing use_cache=False for this forward. Prefer model.generate(..., use_cache=False)."
             )
             if hasattr(logger, "warning_once"):
                 logger.warning_once(msg)
             else:
                 logger.warning(msg)
+            use_cache = False
 
         if self.gradient_checkpointing and self.training:
-            return super().forward(
+            return LlamaModelFastVDiff._call_base_llama_forward(
+                self,
                 input_ids=input_ids,
                 attention_mask=attention_mask,
                 position_ids=position_ids,
@@ -175,10 +598,20 @@ class LlamaModelFastVDiff(LlamaModel):
                 output_attentions=user_output_attentions if user_output_attentions is not None else output_attentions,
                 output_hidden_states=output_hidden_states,
                 return_dict=return_dict,
+                cache_position=cache_position,
+                **kwargs,
             )
 
-        # Need attention weights from layer (K-1) to select tokens before layer K.
-        output_attentions = True
+        # Attention weights from layer (K-1) are needed to select tokens before
+        # layer K, but ONLY at the scoring/prune layers -- which the per-layer
+        # `layer_out_att` below already turns on (need_attn_for_prune / prune_map).
+        # Do NOT force it globally: that made every layer materialize an fp32
+        # [B, H, L, L] attention matrix AND retain it in all_self_attns, blowing
+        # up VRAM on long visual sequences (e.g. llava_onevision). Honor the
+        # caller's request; otherwise fall back to the config default.
+        output_attentions = (
+            user_output_attentions if user_output_attentions is not None else output_attentions
+        )
 
         if input_ids is not None and inputs_embeds is not None:
             raise ValueError("You cannot specify both decoder_input_ids and decoder_inputs_embeds at the same time")
@@ -199,18 +632,45 @@ class LlamaModelFastVDiff(LlamaModel):
             )
             position_ids = position_ids.unsqueeze(0).view(-1, seq_length)
         else:
-            position_ids = position_ids.view(-1, seq_length).long()
+            position_ids = position_ids.long()
+            if position_ids.dim() == 2:
+                position_ids = position_ids.view(-1, seq_length)
+
+        if cache_position is None or int(cache_position.numel()) != int(seq_length):
+            cache_position = torch.arange(seq_length, dtype=torch.long, device=position_ids.device)
 
         if inputs_embeds is None:
             inputs_embeds = self.embed_tokens(input_ids)
+
+        def _prepare_fastv_decoder_attention_mask(mask, cur_batch_size, cur_seq_length, cur_inputs_embeds):
+            if hasattr(self, "_prepare_decoder_attention_mask"):
+                return self._prepare_decoder_attention_mask(
+                    mask, (cur_batch_size, cur_seq_length), cur_inputs_embeds, 0
+                )
+
+            dtype = cur_inputs_embeds.dtype
+            device = cur_inputs_embeds.device
+            min_dtype = torch.finfo(dtype).min
+            # torch<2.1 CUDA triu does not support bfloat16; build in float32 then cast.
+            causal_mask = torch.full(
+                (cur_seq_length, cur_seq_length), min_dtype, dtype=torch.float32, device=device
+            )
+            causal_mask = torch.triu(causal_mask, diagonal=1).to(dtype)
+            causal_mask = causal_mask[None, None, :, :].expand(cur_batch_size, 1, cur_seq_length, cur_seq_length)
+
+            if mask is not None:
+                if mask.dim() == 2:
+                    padding_mask = mask[:, None, None, :].eq(0)
+                    causal_mask = causal_mask.masked_fill(padding_mask[:, :, :, :cur_seq_length], min_dtype)
+                elif mask.dim() == 4:
+                    causal_mask = causal_mask + mask[:, :, :cur_seq_length, :cur_seq_length].to(dtype=dtype)
+            return causal_mask
 
         if attention_mask is None:
             attention_mask = torch.ones(
                 (batch_size, seq_length_with_past), dtype=torch.bool, device=inputs_embeds.device
             )
-        attention_mask = self._prepare_decoder_attention_mask(
-            attention_mask, (batch_size, seq_length), inputs_embeds, past_key_values_length
-        )
+        attention_mask = _prepare_fastv_decoder_attention_mask(attention_mask, batch_size, seq_length, inputs_embeds)
 
         hidden_states = inputs_embeds
 
@@ -227,8 +687,8 @@ class LlamaModelFastVDiff(LlamaModel):
         all_self_attns = () if output_attentions else None
         next_decoder_cache = () if use_cache else None
 
-        SYS_LENGTH = self.fast_v_sys_length
-        IMAGE_TOKEN_LENGTH = self.fast_v_image_token_length
+        SYS_LENGTH = int(getattr(self, "_fastv_runtime_image_start", self.fast_v_sys_length))
+        IMAGE_TOKEN_LENGTH = int(getattr(self, "_fastv_runtime_n_image", self.fast_v_image_token_length))
         FINAL_ATTENTION_RANK = self.fast_v_attention_rank
         # 同 fastv：AGG_LAYER = fastv_k，表示第一阶段从第几层开始做删减图像 token
         AGG_LAYER = self.fast_v_agg_layer
@@ -236,6 +696,49 @@ class LlamaModelFastVDiff(LlamaModel):
         use_two_stage = stage2_offset > 0
         STAGE2_LAYER = min(len(self.layers) - 1, AGG_LAYER + stage2_offset) if use_two_stage else AGG_LAYER
         device = input_ids.device if input_ids is not None else inputs_embeds.device
+
+        # Cambrian SVA kwargs (ignored by plain Llama FastV).
+        vision_tower_aux_feature_list = kwargs.get("vision_tower_aux_feature_list")
+        vision_tower_aux_attention_masks_list = kwargs.get("vision_tower_aux_attention_masks_list")
+        final_vision_feature_size = kwargs.get("final_vision_feature_size")
+        global_context_feature = kwargs.get("global_context_feature")
+        cambrian_sva_ok = vision_tower_aux_feature_list is not None and hasattr(self, "vision_sampler_layers")
+        cambrian_patch_candidate_locals = None
+        cambrian_patch_original_ids = None
+        if cambrian_sva_ok and hasattr(self.config, "image_token_len"):
+            # Cambrian inserts Hx(W+1) tokens (spatial patches + one newline per row).
+            # The grid is NOT always square: prepare_inputs unpads vision features to
+            # the image aspect ratio and reports the true (H, W) per sample in
+            # final_vision_feature_size (e.g. 16x24 for wide ChartQA charts). Deriving
+            # the block from config.image_token_len alone (24x24 -> 600 tokens) would
+            # extend the "image segment" into the question text, letting the pruner
+            # score and delete question tokens as if they were patches.
+            grid_side = int(int(self.config.image_token_len) ** 0.5)
+            grid_h, grid_w = grid_side, grid_side
+            if final_vision_feature_size is not None and len(final_vision_feature_size) == 1:
+                fvs = final_vision_feature_size[0]
+                if fvs is not None and len(fvs) == 2 and int(fvs[0]) > 0 and int(fvs[1]) > 0:
+                    grid_h, grid_w = int(fvs[0]), int(fvs[1])
+            IMAGE_TOKEN_LENGTH = grid_h * (grid_w + 1)
+            self._fastv_cambrian_visual_token_len = int(IMAGE_TOKEN_LENGTH)
+            self._fastv_cambrian_patch_candidate_count = int(grid_h * grid_w)
+            self._fastv_cambrian_aux_visual_token_count = int(grid_h)
+            if hasattr(self.config, "image_position") and not hasattr(self, "_fastv_runtime_image_start"):
+                SYS_LENGTH = int(self.config.image_position)
+            cambrian_patch_candidate_locals = torch.tensor(
+                [row * (grid_w + 1) + col for row in range(grid_h) for col in range(grid_w)],
+                device=device,
+                dtype=torch.long,
+            )
+            # Original patch id (0..H*W-1, row-major over the HxW grid) for each
+            # surviving patch, aligned 1:1 with cambrian_patch_candidate_locals.
+            # subset-SVA uses these to rebuild the full-grid latent query after
+            # pruning has changed the in-block positions.
+            cambrian_patch_original_ids = torch.tensor(
+                [row * grid_w + col for row in range(grid_h) for col in range(grid_w)],
+                device=device,
+                dtype=torch.long,
+            )
 
         prune_schedule = getattr(self, "fastv_prune_schedule", None)
         prune_map = {int(layer): int(target) for layer, target in prune_schedule} if prune_schedule else None
@@ -246,50 +749,188 @@ class LlamaModelFastVDiff(LlamaModel):
         current_n_img = None
         stage2_enabled = False
         cur_attn_mask = attention_mask
+        # Cambrian subset-SVA state: once pruning shrinks the visual block, later
+        # SVA steps run only over surviving patches, indexed by their original id.
+        cambrian_pruned = False
+        cambrian_kept_patch_ids = None
 
-        def _prune_image_tokens(last_layer_attention_avg, cur_hidden_states, n_img, target_keep):
-            nonlocal position_ids
-            img_end = SYS_LENGTH + n_img
-            image_hidden = cur_hidden_states[0, SYS_LENGTH:img_end, :]
+        def _select_positions(values, keep_indexs):
+            if values is None:
+                return None
+            if values.dim() == 3:
+                return values[:, :, keep_indexs]
+            if values.dim() == 2:
+                return values[:, keep_indexs]
+            if values.dim() == 1:
+                return values[keep_indexs]
+            return values
+
+        def _make_relative_position_ids(new_seq_length):
+            base = torch.arange(new_seq_length, device=device, dtype=torch.long)
+            if position_ids.dim() == 3:
+                return base.view(1, 1, -1).expand(position_ids.shape[0], batch_size, -1)
+            return base.unsqueeze(0).expand(batch_size, -1)
+
+        def _compute_position_embeddings(cur_hidden_states):
+            return _compute_llama_position_embeddings(self, cur_hidden_states, position_ids)
+
+        def _call_decoder_layer(decoder_layer, cur_hidden_states, cur_attention_mask, layer_out_att, past_key_value):
+            layer_kwargs = {
+                "attention_mask": cur_attention_mask,
+                "position_ids": position_ids,
+                "past_key_value": past_key_value,
+                "output_attentions": layer_out_att,
+                "use_cache": use_cache,
+                "cache_position": cache_position,
+            }
+            try:
+                params = inspect.signature(decoder_layer.forward).parameters
+                accepts_kwargs = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
+                pos_emb = _compute_position_embeddings(cur_hidden_states)
+                if pos_emb is not None and (accepts_kwargs or "position_embeddings" in params):
+                    layer_kwargs["position_embeddings"] = pos_emb
+                if not accepts_kwargs:
+                    layer_kwargs = {k: v for k, v in layer_kwargs.items() if k in params}
+            except (TypeError, ValueError):
+                pass
+            return decoder_layer(cur_hidden_states, **layer_kwargs)
+
+        def _apply_token_keeps(cur_hidden_states, keep_indexs):
+            nonlocal position_ids, cache_position, cur_attn_mask
+            seq_len_now = int(cur_hidden_states.shape[1])
+            keep_indexs = keep_indexs.to(device=device)
+            keep_indexs = keep_indexs[(keep_indexs >= 0) & (keep_indexs < seq_len_now)]
+            keep_indexs = keep_indexs.sort().values
+            if keep_indexs.numel() == 0:
+                return cur_hidden_states, cur_attn_mask
+            new_seq_length = int(keep_indexs.shape[0])
+            cur_hidden_states = cur_hidden_states[:, keep_indexs, :]
+            pos_mode = getattr(self, "fast_v_rope_positions_after_prune", "relative")
+            if pos_mode == "absolute":
+                position_ids = _select_positions(position_ids, keep_indexs)
+                cache_position = _select_positions(cache_position, keep_indexs)
+                if position_ids is not None:
+                    self._fastv_rope_index_ub = int(position_ids.max().item()) + 1
+            else:
+                position_ids = _make_relative_position_ids(new_seq_length)
+                cache_position = torch.arange(new_seq_length, device=device, dtype=torch.long)
+                self._fastv_rope_index_ub = None
+            cur_attn_mask = _prepare_fastv_decoder_attention_mask(None, batch_size, new_seq_length, cur_hidden_states)
+            return cur_hidden_states, cur_attn_mask
+
+        def _prune_image_tokens(last_layer_attention_avg, cur_hidden_states, n_img, target_keep, candidate_local_indices=None, patch_original_ids=None):
+            nonlocal position_ids, cache_position
+            seq_len_now = int(cur_hidden_states.shape[1])
+            sys_len_now = max(0, min(int(SYS_LENGTH), seq_len_now))
+            n_img = max(0, min(int(n_img), seq_len_now - sys_len_now))
+            if n_img <= 0:
+                return cur_hidden_states, cur_attn_mask, 0, None, None, None
+            img_end = sys_len_now + n_img
+            local_to_original = None
+            if candidate_local_indices is not None:
+                candidate_local_indices = candidate_local_indices.to(device=device, dtype=torch.long)
+                if patch_original_ids is not None:
+                    # Keep candidate positions paired with their original patch id
+                    # before the in-function unique/sort reorders them.
+                    patch_original_ids = patch_original_ids.to(device=device, dtype=torch.long)
+                    valid = (candidate_local_indices >= 0) & (candidate_local_indices < n_img)
+                    cand_v = candidate_local_indices[valid]
+                    orig_v = patch_original_ids[valid] if patch_original_ids.numel() == valid.numel() else None
+                    order = torch.argsort(cand_v)
+                    candidate_local_indices = cand_v[order]
+                    if orig_v is not None:
+                        orig_sorted = orig_v[order]
+                        # Dedup while preserving pairing (unique cand positions).
+                        keep_mask = torch.ones_like(candidate_local_indices, dtype=torch.bool)
+                        if candidate_local_indices.numel() > 1:
+                            keep_mask[1:] = candidate_local_indices[1:] != candidate_local_indices[:-1]
+                        candidate_local_indices = candidate_local_indices[keep_mask]
+                        orig_sorted = orig_sorted[keep_mask]
+                        local_to_original = {
+                            int(loc): int(oid)
+                            for loc, oid in zip(
+                                candidate_local_indices.detach().cpu().tolist(),
+                                orig_sorted.detach().cpu().tolist(),
+                            )
+                        }
+                    else:
+                        candidate_local_indices = candidate_local_indices.unique(sorted=True)
+                else:
+                    candidate_local_indices = candidate_local_indices[
+                        (candidate_local_indices >= 0) & (candidate_local_indices < n_img)
+                    ].unique(sorted=True)
+                n_prunable = int(candidate_local_indices.numel())
+                if n_prunable <= 0:
+                    return cur_hidden_states, cur_attn_mask, 0, None, None, None
+                target_keep = max(1, min(int(target_keep), n_prunable))
+                self._fastv_last_prunable_visual_tokens = int(n_prunable)
+            else:
+                target_keep = max(1, min(int(target_keep), n_img))
+                self._fastv_last_prunable_visual_tokens = int(n_img)
+            image_hidden = cur_hidden_states[0, sys_len_now:img_end, :]
             top_attention_rank_index = fastv_image_topk_indices_diverse(
                 last_layer_attention_avg,
                 image_hidden,
-                SYS_LENGTH,
+                sys_len_now,
                 n_img,
                 target_keep,
                 use_diff=bool(getattr(self, "use_fastv_diff", True)),
                 lambda_tt=float(getattr(self, "fastv_diff_lambda_tt", 1.0)),
                 question_row_index=-1,
                 gamma=float(getattr(self, "fastv_diff_stage2_diversity_gamma", 0.20)),
+                candidate_local_indices=candidate_local_indices,
             )
+            next_patch_original_ids = None
+            if candidate_local_indices is not None:
+                keep_patch_locals = top_attention_rank_index - sys_len_now
+                non_prunable_locals = torch.tensor(
+                    sorted(set(range(n_img)) - set(candidate_local_indices.detach().cpu().tolist())),
+                    device=device,
+                    dtype=torch.long,
+                )
+                keep_visual_locals = torch.cat((keep_patch_locals, non_prunable_locals)).unique(sorted=True)
+                keep_visual_globals = keep_visual_locals + sys_len_now
+                self._fastv_last_kept_patch_tokens = int(keep_patch_locals.numel())
+                self._fastv_last_kept_aux_visual_tokens = int(non_prunable_locals.numel())
+                # Candidate positions for the next pruning stage in the compacted visual block.
+                keep_lookup = {int(local): pos for pos, local in enumerate(keep_visual_locals.detach().cpu().tolist())}
+                kept_patch_local_list = keep_patch_locals.detach().cpu().tolist()
+                next_candidate_local_indices = torch.tensor(
+                    [keep_lookup[int(local)] for local in kept_patch_local_list],
+                    device=device,
+                    dtype=torch.long,
+                )
+                if local_to_original is not None:
+                    # Surviving patches' original ids, aligned with next_candidate_local_indices.
+                    next_patch_original_ids = torch.tensor(
+                        [local_to_original[int(local)] for local in kept_patch_local_list],
+                        device=device,
+                        dtype=torch.long,
+                    )
+            else:
+                keep_visual_globals = top_attention_rank_index
+                next_candidate_local_indices = None
+                self._fastv_last_kept_patch_tokens = int(keep_visual_globals.numel())
+                self._fastv_last_kept_aux_visual_tokens = 0
 
             keep_indexs = torch.cat(
                 (
-                    torch.arange(SYS_LENGTH, device=device),
-                    top_attention_rank_index,
+                    torch.arange(sys_len_now, device=device),
+                    keep_visual_globals,
                     torch.arange(img_end, cur_hidden_states.shape[1], device=device),
                 )
             )
             keep_indexs = keep_indexs.sort().values
-            new_seq_length = keep_indexs.shape[0]
-            cur_hidden_states = cur_hidden_states[:, keep_indexs, :]
-
-            pos_mode = getattr(self, "fast_v_rope_positions_after_prune", "relative")
-            if pos_mode == "absolute":
-                position_ids = position_ids[:, keep_indexs]
-                self._fastv_rope_index_ub = int(position_ids.max().item()) + 1
-            else:
-                position_ids = (
-                    torch.arange(new_seq_length, device=device, dtype=torch.long)
-                    .unsqueeze(0)
-                    .expand(batch_size, -1)
-                )
-                self._fastv_rope_index_ub = None
-
-            new_attention_mask = self._prepare_decoder_attention_mask(
-                None, (batch_size, new_seq_length), inputs_embeds, 0
+            keep_indexs = keep_indexs[(keep_indexs >= 0) & (keep_indexs < seq_len_now)]
+            cur_hidden_states, new_attention_mask = _apply_token_keeps(cur_hidden_states, keep_indexs)
+            return (
+                cur_hidden_states,
+                new_attention_mask,
+                int(keep_visual_globals.numel()),
+                keep_indexs,
+                next_candidate_local_indices,
+                next_patch_original_ids,
             )
-            return cur_hidden_states, new_attention_mask, int(top_attention_rank_index.numel())
 
         for idx, decoder_layer in enumerate(self.layers):
             if output_hidden_states:
@@ -314,13 +955,12 @@ class LlamaModelFastVDiff(LlamaModel):
                 )
             elif prune_map is not None:
                 layer_out_att = output_attentions or (idx in prune_map)
-                layer_outputs = decoder_layer(
+                layer_outputs = _call_decoder_layer(
+                    decoder_layer,
                     hidden_states,
-                    attention_mask=cur_attn_mask,
-                    position_ids=position_ids,
-                    past_key_value=past_key_value,
-                    output_attentions=layer_out_att,
-                    use_cache=use_cache,
+                    cur_attn_mask,
+                    layer_out_att,
+                    past_key_value,
                 )
             else:
                 # 两阶段剪枝：
@@ -335,16 +975,17 @@ class LlamaModelFastVDiff(LlamaModel):
                 elif idx == AGG_LAYER:
                     if layer_outputs is None:
                         raise RuntimeError("FastV: expected previous layer outputs before agg layer")
-                    last_layer_attention_avg = torch.mean(layer_outputs[1], dim=1)[0]
-
-                    n_img_cfg = IMAGE_TOKEN_LENGTH
-                    n_img_rt = getattr(self, "_fastv_runtime_n_image", None)
-                    if n_img_rt is not None:
-                        n_img = int(n_img_rt)
-                    else:
-                        n_img = int(n_img_cfg)
-                    max_img_span = max(0, seq_length_with_past - SYS_LENGTH)
+                    n_img = int(IMAGE_TOKEN_LENGTH)
+                    max_img_span = max(0, hidden_states.shape[1] - int(SYS_LENGTH))
                     n_img = max(1, min(n_img, max_img_span))
+                    gravity_kernel = (
+                        _fastv_rope_gravity_kernel(self, hidden_states, position_ids)
+                        if _FASTV_GRAVITY_CORRECTION
+                        else None
+                    )
+                    last_layer_attention_avg = _fastv_scoring_head_mean(
+                        layer_outputs[1], SYS_LENGTH, n_img, gravity_kernel=gravity_kernel
+                    )
 
                     if use_two_stage:
                         target_keep = max(FINAL_ATTENTION_RANK, int(round((n_img * FINAL_ATTENTION_RANK) ** 0.5)))
@@ -353,12 +994,24 @@ class LlamaModelFastVDiff(LlamaModel):
                         target_keep = FINAL_ATTENTION_RANK
 
                     if target_keep < n_img:
-                        hidden_states, new_attention_mask, current_n_img = _prune_image_tokens(
+                        (
+                            hidden_states,
+                            new_attention_mask,
+                            current_n_img,
+                            _,
+                            cambrian_patch_candidate_locals,
+                            cambrian_patch_original_ids,
+                        ) = _prune_image_tokens(
                             last_layer_attention_avg,
                             hidden_states,
                             n_img,
                             target_keep,
+                            candidate_local_indices=cambrian_patch_candidate_locals,
+                            patch_original_ids=cambrian_patch_original_ids,
                         )
+                        if cambrian_sva_ok and cambrian_patch_original_ids is not None:
+                            cambrian_pruned = True
+                            cambrian_kept_patch_ids = cambrian_patch_original_ids
                     else:
                         current_n_img = n_img
                         new_attention_mask = attention_mask
@@ -367,51 +1020,180 @@ class LlamaModelFastVDiff(LlamaModel):
                 elif use_two_stage and stage2_enabled and idx == STAGE2_LAYER:
                     if layer_outputs is None:
                         raise RuntimeError("FastV: expected previous layer outputs before second prune layer")
-                    last_layer_attention_avg = torch.mean(layer_outputs[1], dim=1)[0]
-                    hidden_states, new_attention_mask, current_n_img = _prune_image_tokens(
+                    gravity_kernel = (
+                        _fastv_rope_gravity_kernel(self, hidden_states, position_ids)
+                        if _FASTV_GRAVITY_CORRECTION
+                        else None
+                    )
+                    last_layer_attention_avg = _fastv_scoring_head_mean(
+                        layer_outputs[1],
+                        SYS_LENGTH,
+                        current_n_img if current_n_img is not None else IMAGE_TOKEN_LENGTH,
+                        gravity_kernel=gravity_kernel,
+                    )
+                    (
+                        hidden_states,
+                        new_attention_mask,
+                        current_n_img,
+                        _,
+                        cambrian_patch_candidate_locals,
+                        cambrian_patch_original_ids,
+                    ) = _prune_image_tokens(
                         last_layer_attention_avg,
                         hidden_states,
                         current_n_img,
                         FINAL_ATTENTION_RANK,
+                        candidate_local_indices=cambrian_patch_candidate_locals,
+                        patch_original_ids=cambrian_patch_original_ids,
                     )
+                    if cambrian_sva_ok and cambrian_patch_original_ids is not None:
+                        cambrian_pruned = True
+                        cambrian_kept_patch_ids = cambrian_patch_original_ids
                     stage2_enabled = False
                 else:
-                    new_attention_mask = self._prepare_decoder_attention_mask(
-                        None, (batch_size, hidden_states.shape[1]), inputs_embeds, 0
+                    new_attention_mask = _prepare_fastv_decoder_attention_mask(
+                        None, batch_size, hidden_states.shape[1], hidden_states
                     )
 
-                layer_outputs = decoder_layer(
+                layer_outputs = _call_decoder_layer(
+                    decoder_layer,
                     hidden_states,
-                    attention_mask=new_attention_mask,
-                    position_ids=position_ids,
-                    past_key_value=past_key_value,
-                    output_attentions=layer_out_att,
-                    use_cache=use_cache,
+                    new_attention_mask,
+                    layer_out_att,
+                    past_key_value,
                 )
 
             hidden_states = layer_outputs[0]
 
-            if prune_map is not None and idx in prune_map:
-                last_layer_attention_avg = torch.mean(layer_outputs[1], dim=1)[0]
-                n_img = current_n_img if current_n_img is not None else IMAGE_TOKEN_LENGTH
-                max_img_span = max(0, hidden_states.shape[1] - SYS_LENGTH)
-                n_img = max(1, min(int(n_img), max_img_span))
-                target_keep = prune_map[idx]
-                if target_keep < n_img:
-                    hidden_states, cur_attn_mask, current_n_img = _prune_image_tokens(
-                        last_layer_attention_avg,
+            if cambrian_sva_ok:
+                if not cambrian_pruned:
+                    hidden_states = _apply_cambrian_sva_after_layer(
+                        self,
+                        idx,
                         hidden_states,
-                        n_img,
-                        target_keep,
+                        vision_tower_aux_feature_list,
+                        vision_tower_aux_attention_masks_list,
+                        final_vision_feature_size,
+                        global_context_feature,
                     )
                 else:
-                    current_n_img = n_img
+                    hidden_states, cambrian_sva_ok = _apply_cambrian_subset_sva_after_layer(
+                        self,
+                        idx,
+                        hidden_states,
+                        vision_tower_aux_feature_list,
+                        vision_tower_aux_attention_masks_list,
+                        final_vision_feature_size,
+                        global_context_feature,
+                        int(SYS_LENGTH),
+                        cambrian_kept_patch_ids,
+                        cambrian_patch_candidate_locals,
+                    )
+
+            if prune_map is not None and idx in prune_map:
+                seq_before = int(hidden_states.shape[1])
+                layer_keeps = getattr(self, "_fastv_layer_keeps", None)
+                len_before_map = getattr(self, "_fastv_len_before_prune", None)
+                use_frozen = (
+                    bool(getattr(self, "_fastv_prefill_done", False))
+                    and isinstance(layer_keeps, dict)
+                    and idx in layer_keeps
+                    and isinstance(len_before_map, dict)
+                    and idx in len_before_map
+                )
+                if use_frozen:
+                    base_len = int(len_before_map[idx])
+                    keep_indexs = layer_keeps[idx].to(device=device)
+                    if seq_before > base_len:
+                        keep_indexs = torch.cat(
+                            (
+                                keep_indexs,
+                                torch.arange(base_len, seq_before, device=device, dtype=keep_indexs.dtype),
+                            )
+                        )
+                    hidden_states, cur_attn_mask = _apply_token_keeps(hidden_states, keep_indexs)
+                    current_n_img = max(1, int(hidden_states.shape[1]) - int(SYS_LENGTH))
+                    # Restore frozen subset-SVA state for this decode step.
+                    patch_id_map = getattr(self, "_fastv_cambrian_kept_patch_ids", None)
+                    patch_loc_map = getattr(self, "_fastv_cambrian_kept_patch_locals", None)
+                    if isinstance(patch_id_map, dict) and idx in patch_id_map:
+                        cambrian_kept_patch_ids = patch_id_map[idx].to(device=device)
+                        cambrian_pruned = True
+                        if isinstance(patch_loc_map, dict) and idx in patch_loc_map:
+                            cambrian_patch_candidate_locals = patch_loc_map[idx].to(device=device)
+                else:
+                    n_img = current_n_img if current_n_img is not None else IMAGE_TOKEN_LENGTH
+                    max_img_span = max(0, hidden_states.shape[1] - SYS_LENGTH)
+                    n_img = max(1, min(int(n_img), max_img_span))
+                    gravity_kernel = (
+                        _fastv_rope_gravity_kernel(self, hidden_states, position_ids)
+                        if _FASTV_GRAVITY_CORRECTION
+                        else None
+                    )
+                    last_layer_attention_avg = _fastv_scoring_head_mean(
+                        layer_outputs[1], SYS_LENGTH, n_img, gravity_kernel=gravity_kernel
+                    )
+                    target_keep = int(prune_map[idx])
+                    # OneVision AnyRes: schedule targets are absolute counts for a
+                    # fixed reference length (usually 729). Scale to the original
+                    # runtime image token count so retain ratios stay stable.
+                    ref_image_len = getattr(self, "fastv_prune_schedule_ref_image_len", None)
+                    if ref_image_len is not None and int(ref_image_len) > 0:
+                        target_keep = max(
+                            1,
+                            int(round(target_keep * float(IMAGE_TOKEN_LENGTH) / float(ref_image_len))),
+                        )
+                    if target_keep < n_img:
+                        (
+                            hidden_states,
+                            cur_attn_mask,
+                            current_n_img,
+                            keep_indexs,
+                            cambrian_patch_candidate_locals,
+                            cambrian_patch_original_ids,
+                        ) = _prune_image_tokens(
+                            last_layer_attention_avg,
+                            hidden_states,
+                            n_img,
+                            target_keep,
+                            candidate_local_indices=cambrian_patch_candidate_locals,
+                            patch_original_ids=cambrian_patch_original_ids,
+                        )
+                        if cambrian_sva_ok and cambrian_patch_original_ids is not None:
+                            cambrian_pruned = True
+                            cambrian_kept_patch_ids = cambrian_patch_original_ids
+                        if keep_indexs is not None and not getattr(self, "_fastv_prefill_done", False):
+                            if not isinstance(getattr(self, "_fastv_layer_keeps", None), dict):
+                                self._fastv_layer_keeps = {}
+                            if not isinstance(getattr(self, "_fastv_len_before_prune", None), dict):
+                                self._fastv_len_before_prune = {}
+                            # Freeze prompt-only keeps (exclude any decode tokens beyond prefill).
+                            self._fastv_len_before_prune[idx] = seq_before
+                            self._fastv_layer_keeps[idx] = keep_indexs.detach().clone()
+                            if cambrian_patch_original_ids is not None:
+                                if not isinstance(getattr(self, "_fastv_cambrian_kept_patch_ids", None), dict):
+                                    self._fastv_cambrian_kept_patch_ids = {}
+                                self._fastv_cambrian_kept_patch_ids[idx] = cambrian_patch_original_ids.detach().clone()
+                                if not isinstance(getattr(self, "_fastv_cambrian_kept_patch_locals", None), dict):
+                                    self._fastv_cambrian_kept_patch_locals = {}
+                                if cambrian_patch_candidate_locals is not None:
+                                    self._fastv_cambrian_kept_patch_locals[idx] = (
+                                        cambrian_patch_candidate_locals.detach().clone()
+                                    )
+                    else:
+                        current_n_img = n_img
 
             if use_cache:
                 next_decoder_cache += (layer_outputs[-1],)
 
-            if layer_out_att:
+            if layer_out_att and all_self_attns is not None:
+                # Only retained when the caller asked for attentions. The prune
+                # layers compute attention for scoring and discard it in-place;
+                # accumulating those fp32 [B, H, L, L] tensors is what caused OOM.
                 all_self_attns += (layer_outputs[1],)
+
+        # Later decode steps with use_cache=False must reuse the same prune layout.
+        self._fastv_prefill_done = True
 
         hidden_states = self.norm(hidden_states)
 
@@ -447,6 +1229,7 @@ def configure_llama_fastv_diff(
     fastv_diff_stage2_layer_offset: int = 2,
     fastv_diff_stage2_diversity_gamma: float = 0.20,
     fastv_prune_schedule=None,
+    fastv_prune_schedule_ref_image_len=None,
 ) -> None:
     """Attach FastV + diff hyper-parameters to the inner LLaMA (``LlamaModelFastVDiff`` instance)."""
     if fastv_k <= 0:
@@ -455,6 +1238,9 @@ def configure_llama_fastv_diff(
         raise ValueError("rope_positions_after_prune must be 'relative' or 'absolute'")
     llama_inner.use_fast_v = True
     llama_inner.fast_v_inplace = inplace
+    if inplace and hasattr(llama_inner, "config") and llama_inner.config is not None:
+        # DynamicCache + inplace prune is unsafe; keep generate on full recomputes.
+        llama_inner.config.use_cache = False
     llama_inner.fast_v_agg_layer = fastv_k
     llama_inner.fast_v_sys_length = sys_len
     llama_inner.fast_v_image_token_length = image_len
@@ -471,6 +1257,13 @@ def configure_llama_fastv_diff(
     llama_inner.fastv_diff_lambda_tt = float(fastv_diff_lambda_tt)
     llama_inner.fastv_diff_stage2_layer_offset = int(fastv_diff_stage2_layer_offset)
     llama_inner.fastv_diff_stage2_diversity_gamma = float(fastv_diff_stage2_diversity_gamma)
+    if fastv_prune_schedule_ref_image_len is None:
+        llama_inner.fastv_prune_schedule_ref_image_len = None
+    else:
+        ref_len = int(fastv_prune_schedule_ref_image_len)
+        if ref_len <= 0:
+            raise ValueError("fastv_prune_schedule_ref_image_len must be positive when set")
+        llama_inner.fastv_prune_schedule_ref_image_len = ref_len
     patch_llama_rotary_emb_for_fastv(llama_inner, rope_table_len=rope_table_len)
 
 
@@ -481,12 +1274,164 @@ def patch_llama_like_model_fastv_diff(llama_inner, **configure_kwargs) -> None:
     class for us.  The instance must expose the Hugging Face LlamaModel surface
     used by ``LlamaModelFastVDiff.forward``.
     """
-    required = ("layers", "embed_tokens", "norm", "_prepare_decoder_attention_mask")
+    required = ("layers", "embed_tokens", "norm")
     missing = [name for name in required if not hasattr(llama_inner, name)]
     if missing:
         raise TypeError(
             "FastV+diff can only patch Llama-like decoder modules; "
             f"missing attributes: {', '.join(missing)}"
         )
+    # Save the class's original forward before rebinding.  LlamaModelFastVDiff.forward
+    # uses this via _call_base_llama_forward because super() cannot work on a foreign instance.
+    if not hasattr(llama_inner, "_fastv_base_forward"):
+        original_forward = llama_inner.__class__.forward
+        # Cambrian (and similar) custom Llama forwards omit position_embeddings required by
+        # transformers>=4.44 LlamaAttention; wrap so the base path stays usable.
+        llama_inner._fastv_base_forward = _wrap_base_forward_with_position_embeddings(original_forward)
     llama_inner.forward = types.MethodType(LlamaModelFastVDiff.forward, llama_inner)
-    configure_llama_fastv_diff(llama_inner, **configure_kwargs)
+    # Tolerate partially synced trees where configure_llama_fastv_diff is older
+    # than builder_diff (e.g. missing fastv_prune_schedule_ref_image_len).
+    import inspect
+
+    sig = inspect.signature(configure_llama_fastv_diff)
+    if any(p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()):
+        filtered_kwargs = configure_kwargs
+    else:
+        filtered_kwargs = {k: v for k, v in configure_kwargs.items() if k in sig.parameters}
+        dropped = sorted(set(configure_kwargs) - set(filtered_kwargs))
+        if dropped:
+            print(
+                "[FastV+diff][WARN] configure_llama_fastv_diff ignored unsupported kwargs: "
+                + ", ".join(dropped)
+            )
+    configure_llama_fastv_diff(llama_inner, **filtered_kwargs)
+
+
+def patch_cambrian_generate_for_fastv(causal_lm) -> None:
+    """Bypass Cambrian's ``inputs_embeds`` generate shortcut when FastV inplace is on.
+
+    Official Cambrian generate + ``use_cache=False`` (required by FastV) breaks multimodal
+    decode. We instead:
+      1) prepare multimodal embeds once
+      2) greedily decode while reusing frozen FastV prune indices across steps
+    """
+    if getattr(causal_lm, "_fastv_cambrian_generate_patched", False):
+        return
+
+    cambrian_generate = causal_lm.__class__.generate
+
+    def _reset_fastv_session(decoder) -> None:
+        decoder._fastv_prefill_done = False
+        decoder._fastv_layer_keeps = {}
+        decoder._fastv_len_before_prune = {}
+        decoder._fastv_cambrian_kept_patch_ids = {}
+        decoder._fastv_cambrian_kept_patch_locals = {}
+
+    @torch.no_grad()
+    def generate_wrapped(self, inputs=None, images=None, image_sizes=None, **kwargs):
+        if images is None:
+            return cambrian_generate(self, inputs, images=images, image_sizes=image_sizes, **kwargs)
+
+        max_new_tokens = int(kwargs.get("max_new_tokens", 128) or 128)
+        temperature = float(kwargs.get("temperature", 0.0) or 0.0)
+        do_sample = bool(kwargs.get("do_sample", False)) and temperature > 0
+        stopping_criteria = kwargs.get("stopping_criteria", None)
+
+        decoder = self.get_model()
+        _reset_fastv_session(decoder)
+        if inputs is not None:
+            image_positions = (inputs[0] == IMAGE_TOKEN_INDEX).nonzero(as_tuple=False).flatten()
+            if image_positions.numel() > 0:
+                decoder._fastv_runtime_image_start = int(image_positions[0].item())
+
+        (
+            _input_ids,
+            position_ids,
+            attention_mask,
+            _past,
+            inputs_embeds,
+            _labels,
+            vision_tower_aux_feature_list,
+            vision_tower_aux_attention_masks_list,
+            final_vision_feature_size,
+            global_context_feature,
+        ) = self.prepare_inputs_labels_for_multimodal(
+            inputs,
+            None,
+            None,
+            None,
+            None,
+            images,
+            image_sizes=image_sizes,
+        )
+        self.vision_tower_aux_feature_list = vision_tower_aux_feature_list
+        self.vision_tower_aux_attention_masks_list = vision_tower_aux_attention_masks_list
+        self.final_vision_feature_size = final_vision_feature_size
+        self.global_context_feature = global_context_feature
+
+        cur_embeds = inputs_embeds
+        cur_attn = attention_mask
+        cur_pos = position_ids
+        if cur_pos is None:
+            cur_pos = torch.arange(cur_embeds.shape[1], device=cur_embeds.device, dtype=torch.long).unsqueeze(0)
+        if cur_attn is None:
+            cur_attn = torch.ones(cur_embeds.shape[:2], device=cur_embeds.device, dtype=torch.long)
+
+        generated = []
+        eos_token_id = getattr(self.config, "eos_token_id", None)
+        pad_token_id = getattr(self.config, "pad_token_id", None)
+
+        for _ in range(max_new_tokens):
+            outputs = self.model(
+                inputs_embeds=cur_embeds,
+                attention_mask=cur_attn,
+                position_ids=cur_pos,
+                use_cache=False,
+                return_dict=True,
+                vision_tower_aux_feature_list=vision_tower_aux_feature_list,
+                vision_tower_aux_attention_masks_list=vision_tower_aux_attention_masks_list,
+                final_vision_feature_size=final_vision_feature_size,
+                global_context_feature=global_context_feature,
+            )
+            logits = self.lm_head(outputs.last_hidden_state[:, -1, :])
+            vocab_size = int(getattr(self.config, "vocab_size", logits.shape[-1]))
+            logits = logits[..., :vocab_size]
+            # NaN/Inf logits → argmax can pick garbage / OOV ids.
+            if not torch.isfinite(logits).all():
+                logits = torch.nan_to_num(logits, nan=-1e4, posinf=1e4, neginf=-1e4)
+            if do_sample:
+                probs = torch.softmax(logits / max(temperature, 1e-5), dim=-1)
+                next_id = torch.multinomial(probs, num_samples=1)
+            else:
+                next_id = torch.argmax(logits, dim=-1, keepdim=True)
+
+            next_id = next_id.to(dtype=torch.long).clamp_(0, vocab_size - 1)
+            generated.append(next_id)
+            if eos_token_id is not None and int(next_id.item()) == int(eos_token_id):
+                break
+            if pad_token_id is not None and int(next_id.item()) == int(pad_token_id):
+                break
+            if stopping_criteria is not None:
+                cur_output_ids = torch.cat([inputs, *generated], dim=1)
+                if callable(stopping_criteria):
+                    should_stop = stopping_criteria(cur_output_ids, None)
+                else:
+                    should_stop = all(criteria(cur_output_ids, None) for criteria in stopping_criteria)
+                if should_stop:
+                    break
+
+            next_embed = decoder.embed_tokens(next_id).to(dtype=cur_embeds.dtype)
+            cur_embeds = torch.cat([cur_embeds, next_embed], dim=1)
+            ones = torch.ones((cur_attn.shape[0], 1), device=cur_attn.device, dtype=cur_attn.dtype)
+            cur_attn = torch.cat([cur_attn, ones], dim=1)
+            next_pos = cur_pos[:, -1:] + 1
+            cur_pos = torch.cat([cur_pos, next_pos], dim=1)
+
+        if not generated:
+            return inputs
+        gen_ids = torch.cat(generated, dim=1)
+        return torch.cat([inputs, gen_ids], dim=1)
+
+    causal_lm.generate = types.MethodType(generate_wrapped, causal_lm)
+    causal_lm._fastv_cambrian_generate_patched = True
+    print("[FastV+diff] Cambrian generate patched for FastV (frozen-prune greedy decode)")

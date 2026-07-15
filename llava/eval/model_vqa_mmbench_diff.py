@@ -58,6 +58,19 @@ def get_options(row, options):
     return parsed_options
 
 
+def _is_cambrian_multi_tower_processor(image_processor) -> bool:
+    return isinstance(image_processor, (list, tuple))
+
+
+def _process_images_for_generate(image, image_processor, model_config):
+    if _is_cambrian_multi_tower_processor(image_processor):
+        from cambrian.mm_utils import process_images as cambrian_process_images
+
+        return cambrian_process_images([image], image_processor, model_config), [image.size], True
+    image_tensor = process_images([image], image_processor, model_config)[0]
+    return image_tensor.unsqueeze(0).half().cuda(), None, False
+
+
 def eval_model(args):
     # Model
     disable_torch_init()
@@ -77,6 +90,8 @@ def eval_model(args):
         fastv_diff_lambda_tt=args.fastv_diff_lambda_tt,
         fastv_diff_stage2_layer_offset=args.fastv_diff_stage2_layer_offset,
         fastv_diff_stage2_diversity_gamma=args.fastv_diff_stage2_diversity_gamma,
+        fastv_prune_layers=args.fastv_prune_layers,
+        fastv_prune_schedule=args.fastv_prune_schedule,
     )
 
     questions = pd.read_table(os.path.expanduser(args.question_file))
@@ -127,29 +142,36 @@ def eval_model(args):
 
             input_ids = tokenizer_image_token(prompt, tokenizer, IMAGE_TOKEN_INDEX, return_tensors='pt').unsqueeze(0).cuda()
 
-            image_tensor = process_images([image], image_processor, model.config)[0]
+            image_tensor, image_sizes, is_cambrian = _process_images_for_generate(image, image_processor, model.config)
             # image_tensor = image_processor.preprocess(image, return_tensors='pt')['pixel_values'][0]
 
             stop_str = conv.sep if conv.sep_style != SeparatorStyle.TWO else conv.sep2
 
+            generate_kwargs = dict(
+                images=image_tensor,
+                do_sample=True if args.temperature > 0 else False,
+                temperature=args.temperature,
+                top_p=args.top_p,
+                num_beams=args.num_beams,
+                # no_repeat_ngram_size=3,
+                max_new_tokens=1024,
+                use_cache=False,
+            )
+            if is_cambrian:
+                generate_kwargs["image_sizes"] = image_sizes
+
             with torch.inference_mode():
-                output_ids = model.generate(
-                    input_ids,
-                    images=image_tensor.unsqueeze(0).half().cuda(),
-                    do_sample=True if args.temperature > 0 else False,
-                    temperature=args.temperature,
-                    top_p=args.top_p,
-                    num_beams=args.num_beams,
-                    # no_repeat_ngram_size=3,
-                    max_new_tokens=1024,
-                    use_cache=False)
+                output_ids = model.generate(input_ids, **generate_kwargs)
 
             input_token_len = input_ids.shape[1]
-            n_diff_input_output = (input_ids != output_ids[:, :input_token_len]).sum().item()
-            if n_diff_input_output > 0:
-                print(f'[Warning] {n_diff_input_output} output_ids are not the same as the input_ids')
-            outputs = tokenizer.batch_decode(output_ids[:, input_token_len:], skip_special_tokens=True)[0]
+            if output_ids.shape[1] > input_token_len:
+                n_diff_input_output = (input_ids != output_ids[:, :input_token_len]).sum().item()
+                if n_diff_input_output > 0:
+                    print(f'[Warning] {n_diff_input_output} output_ids are not the same as the input_ids')
+            outputs = tokenizer.batch_decode(output_ids, skip_special_tokens=True)[0] if is_cambrian else tokenizer.batch_decode(output_ids[:, input_token_len:], skip_special_tokens=True)[0]
             outputs = outputs.strip()
+            if is_cambrian and not outputs and output_ids.numel() > 0:
+                outputs = tokenizer.batch_decode(output_ids, skip_special_tokens=True)[0].strip()
             if outputs.endswith(stop_str):
                 outputs = outputs[:-len(stop_str)]
             outputs = outputs.strip()
@@ -206,6 +228,8 @@ if __name__ == "__main__":
     parser.add_argument("--fastv-diff-lambda-tt", type=float, default=1.0)
     parser.add_argument("--fastv-diff-stage2-layer-offset", type=int, default=2)
     parser.add_argument("--fastv-diff-stage2-diversity-gamma", type=float, default=0.20)
+    parser.add_argument("--fastv-prune-layers", type=str, default=None)
+    parser.add_argument("--fastv-prune-schedule", type=str, default=None)
     args = parser.parse_args()
 
     eval_model(args)

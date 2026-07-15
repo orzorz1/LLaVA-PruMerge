@@ -63,6 +63,19 @@ if [[ ! -d "${IMAGE_FOLDER}" ]]; then
   echo "[parallel] 错误：缺少图像目录 ${IMAGE_FOLDER}" >&2
   exit 1
 fi
+# Full SEED includes video items as middle-frame stills; do not drop them.
+video_frame_dir="${IMAGE_FOLDER}/SEED-Bench-video-image"
+if grep -q 'SEED-Bench-video-image' "${QUESTION_FILE}"; then
+  video_frame_count=0
+  if [[ -d "$video_frame_dir" ]]; then
+    video_frame_count="$(find "$video_frame_dir" -type f | wc -l | tr -d ' ')"
+  fi
+  if [[ "$video_frame_count" -eq 0 ]]; then
+    echo "[parallel] 错误：jsonl 含 video 题，但 ${video_frame_dir} 为空。" >&2
+    echo "[parallel] 请用 playground/data/eval/seed_bench/extract_video_frames.py 抽中间帧，勿丢弃 video。" >&2
+    exit 1
+  fi
+fi
 
 echo "[parallel] SEED diff eval"
 echo "[parallel]   MODEL_PATH=${MODEL_PATH}"

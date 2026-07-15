@@ -11,14 +11,50 @@ from tqdm import tqdm
 import shortuuid
 
 from llava.constants import IMAGE_TOKEN_INDEX, DEFAULT_IMAGE_TOKEN, DEFAULT_IM_START_TOKEN, DEFAULT_IM_END_TOKEN
-from llava.conversation import conv_templates
+from llava.conversation import SeparatorStyle, conv_templates
 from llava.model.builder_diff import load_pretrained_model_diff
 from llava.utils import disable_torch_init
-from llava.mm_utils import tokenizer_image_token, process_images, get_model_name_from_path
+from llava.mm_utils import KeywordsStoppingCriteria, tokenizer_image_token, process_images, get_model_name_from_path
 from torch.utils.data import Dataset, DataLoader
 
 from PIL import Image
 import math
+
+
+def _decode_vqa_output(tokenizer, input_ids, output_ids, *, embeds_generate: bool = False) -> str:
+    """Decode generate() outputs.
+
+    Cambrian (and similar) ``generate`` may return only newly generated token ids,
+    or ``input_ids + generated`` (LLaVA-style). Never decode raw ``input_ids`` that
+    still contain ``IMAGE_TOKEN_INDEX`` (-200); sentencepiece will raise IndexError.
+    """
+    vocab_size = int(getattr(tokenizer, "vocab_size", 0) or 0)
+    if vocab_size <= 0:
+        vocab_size = len(tokenizer)
+
+    def _safe_decode(token_ids: torch.Tensor) -> str:
+        ids = token_ids.detach().to(dtype=torch.long, device="cpu").clone()
+        if ids.dim() == 1:
+            ids = ids.unsqueeze(0)
+        # Drop negative placeholders (e.g. IMAGE_TOKEN_INDEX=-200) and OOV ids.
+        invalid = (ids < 0) | (ids >= vocab_size)
+        if invalid.any():
+            pad_id = tokenizer.pad_token_id
+            if pad_id is None:
+                pad_id = tokenizer.eos_token_id if tokenizer.eos_token_id is not None else 0
+            ids = ids.masked_fill(invalid, int(pad_id))
+        return tokenizer.batch_decode(ids, skip_special_tokens=True)[0]
+
+    if embeds_generate or output_ids.shape[1] <= input_ids.shape[1]:
+        # Only-new-tokens path, or empty generation: decode whatever was returned,
+        # but sanitize invalid ids first.
+        text = _safe_decode(output_ids)
+    else:
+        input_token_len = input_ids.shape[1]
+        text = _safe_decode(output_ids[:, input_token_len:])
+        # Do NOT fall back to decoding the full sequence: prompt may contain
+        # IMAGE_TOKEN_INDEX and crash sentencepiece.
+    return text.strip()
 
 
 def _llava_lm_device(model) -> torch.device:
@@ -27,6 +63,23 @@ def _llava_lm_device(model) -> torch.device:
         return model.get_model().embed_tokens.weight.device
     except Exception:
         return next(model.parameters()).device
+
+
+def _is_cambrian_multi_tower_processor(image_processor) -> bool:
+    return isinstance(image_processor, (list, tuple))
+
+
+def _process_cambrian_images(images, image_processor, model_config, device: torch.device):
+    """Cambrian official multi-tower preprocessing (list of processors)."""
+    from cambrian.mm_utils import process_images as cambrian_process_images
+
+    image_tensors = cambrian_process_images(images, image_processor, model_config)
+    moved = []
+    for tensor in image_tensors:
+        if tensor.device != device:
+            tensor = tensor.to(device=device, non_blocking=True)
+        moved.append(tensor)
+    return moved
 
 
 def build_textvqa_prompt(line, model_config, conv_mode: str) -> str:
@@ -41,6 +94,37 @@ def build_textvqa_prompt(line, model_config, conv_mode: str) -> str:
     conv.append_message(conv.roles[0], qs)
     conv.append_message(conv.roles[1], None)
     return conv.get_prompt()
+
+
+def build_stop_criteria(conv_mode: str, tokenizer, input_ids):
+    conv = conv_templates[conv_mode].copy()
+    stop_str = conv.sep if conv.sep_style != SeparatorStyle.TWO else conv.sep2
+    return stop_str, KeywordsStoppingCriteria([stop_str], tokenizer, input_ids)
+
+
+def strip_stop_str(text: str, stop_str: str) -> str:
+    text = text.strip()
+    if stop_str and text.endswith(stop_str):
+        text = text[: -len(stop_str)].strip()
+    return text
+
+
+def fastv_debug_metadata(model, input_ids, output_ids):
+    decoder = model.get_model() if hasattr(model, "get_model") else model
+    return {
+        "fastv_runtime_image_start": getattr(decoder, "_fastv_runtime_image_start", None),
+        "fastv_cambrian_visual_token_len": getattr(decoder, "_fastv_cambrian_visual_token_len", None),
+        "fastv_cambrian_patch_candidate_count": getattr(decoder, "_fastv_cambrian_patch_candidate_count", None),
+        "fastv_cambrian_aux_visual_token_count": getattr(decoder, "_fastv_cambrian_aux_visual_token_count", None),
+        "fastv_last_prunable_visual_tokens": getattr(decoder, "_fastv_last_prunable_visual_tokens", None),
+        "fastv_last_kept_patch_tokens": getattr(decoder, "_fastv_last_kept_patch_tokens", None),
+        "fastv_last_kept_aux_visual_tokens": getattr(decoder, "_fastv_last_kept_aux_visual_tokens", None),
+        "cambrian_config_image_position": getattr(getattr(model, "config", None), "image_position", None),
+        "cambrian_config_image_token_len": getattr(getattr(model, "config", None), "image_token_len", None),
+        "input_token_len": int(input_ids.shape[1]),
+        "output_token_len": int(output_ids.shape[1]),
+        "generated_token_len": int(max(0, output_ids.shape[1] - input_ids.shape[1])),
+    }
 
 
 def split_list(lst, n):
@@ -119,6 +203,8 @@ def eval_model(args):
         fastv_diff_lambda_tt=args.fastv_diff_lambda_tt,
         fastv_diff_stage2_layer_offset=args.fastv_diff_stage2_layer_offset,
         fastv_diff_stage2_diversity_gamma=args.fastv_diff_stage2_diversity_gamma,
+        fastv_prune_layers=args.fastv_prune_layers,
+        fastv_prune_schedule=args.fastv_prune_schedule,
     )
     infer_device = _llava_lm_device(model)
     infer_dtype = getattr(model, "dtype", torch.float16)
@@ -133,6 +219,70 @@ def eval_model(args):
     if "plain" in model_name and "finetune" not in model_name.lower() and "mmtag" not in conv_mode:
         conv_mode = conv_mode + "_mmtag"
         print(f"It seems that this is a plain model, but it is not using a mmtag prompt, auto switching to {conv_mode}.")
+
+    use_cambrian = _is_cambrian_multi_tower_processor(image_processor)
+    if use_cambrian:
+        print(f"[Cambrian] multi-tower eval path with {len(image_processor)} processors, conv_mode={conv_mode}")
+        for line in tqdm(questions, total=len(questions)):
+            idx = line["question_id"]
+            cur_prompt = line["text"]
+            prompt = build_textvqa_prompt(line, model.config, conv_mode)
+            image = Image.open(os.path.join(args.image_folder, line["image"])).convert("RGB")
+            image_tensor = _process_cambrian_images([image], image_processor, model.config, infer_device)
+            input_ids = tokenizer_image_token(prompt, tokenizer, IMAGE_TOKEN_INDEX, return_tensors="pt")
+            input_ids = input_ids.unsqueeze(0).to(device=infer_device, non_blocking=True)
+            stop_str, stopping_criteria = build_stop_criteria(conv_mode, tokenizer, input_ids)
+
+            with torch.inference_mode():
+                if hasattr(model, "generation_config") and model.generation_config is not None:
+                    model.generation_config.use_cache = False
+                output_ids = model.generate(
+                    input_ids,
+                    images=image_tensor,
+                    image_sizes=[image.size],
+                    do_sample=True if args.temperature > 0 else False,
+                    temperature=args.temperature,
+                    top_p=args.top_p,
+                    num_beams=args.num_beams,
+                    max_new_tokens=args.max_new_tokens,
+                    stopping_criteria=[stopping_criteria],
+                    use_cache=False,
+                )
+
+            # After FastV Cambrian generate patch, output_ids includes the prompt
+            # (LLaVA-style). Auto-detect still handles the old embeds-only path.
+            outputs = _decode_vqa_output(tokenizer, input_ids, output_ids, embeds_generate=False)
+            outputs = strip_stop_str(outputs, stop_str)
+
+            ans_id = shortuuid.uuid()
+            ans_file.write(
+                json.dumps(
+                    {
+                        "question_id": idx,
+                        "prompt": cur_prompt,
+                        "text": outputs,
+                        "answer_id": ans_id,
+                        "model_id": model_name + "-fastv-diff",
+                        "metadata": {
+                            "fastv_k": args.fastv_k,
+                            "fastv_r": args.fastv_r,
+                            "fastv_sys_len": args.fastv_sys_len,
+                            "fastv_image_len": args.fastv_image_len,
+                            "fastv_rope_table_len": args.fastv_rope_table_len,
+                            "fastv_rope_positions_after_prune": args.fastv_rope_positions_after_prune,
+                            "use_fastv_diff": not args.no_fastv_diff,
+                            "fastv_diff_lambda_tt": args.fastv_diff_lambda_tt,
+                            "fastv_diff_stage2_layer_offset": args.fastv_diff_stage2_layer_offset,
+                            "fastv_diff_stage2_diversity_gamma": args.fastv_diff_stage2_diversity_gamma,
+                            "fastv_prune_layers": args.fastv_prune_layers,
+                            **fastv_debug_metadata(model, input_ids, output_ids),
+                        },
+                    }
+                )
+                + "\n"
+            )
+        ans_file.close()
+        return
 
     data_loader = create_data_loader(
         questions,
@@ -149,8 +299,11 @@ def eval_model(args):
         cur_prompt = line["text"]
 
         input_ids = input_ids.to(device=infer_device, non_blocking=True)
+        stop_str, stopping_criteria = build_stop_criteria(conv_mode, tokenizer, input_ids)
 
         with torch.inference_mode():
+            if hasattr(model, "generation_config") and model.generation_config is not None:
+                model.generation_config.use_cache = False
             output_ids = model.generate(
                 input_ids,
                 images=image_tensor.to(dtype=infer_dtype, device=infer_device, non_blocking=True),
@@ -159,6 +312,7 @@ def eval_model(args):
                 top_p=args.top_p,
                 num_beams=args.num_beams,
                 max_new_tokens=args.max_new_tokens,
+                stopping_criteria=[stopping_criteria],
                 use_cache=False,
             )
 
@@ -167,7 +321,7 @@ def eval_model(args):
         if n_diff_input_output > 0:
             print(f"[Warning] {n_diff_input_output} output_ids are not the same as the input_ids")
         outputs = tokenizer.batch_decode(output_ids[:, input_token_len:], skip_special_tokens=True)[0]
-        outputs = outputs.strip()
+        outputs = strip_stop_str(outputs, stop_str)
 
         ans_id = shortuuid.uuid()
         ans_file.write(
@@ -189,6 +343,8 @@ def eval_model(args):
                         "fastv_diff_lambda_tt": args.fastv_diff_lambda_tt,
                         "fastv_diff_stage2_layer_offset": args.fastv_diff_stage2_layer_offset,
                         "fastv_diff_stage2_diversity_gamma": args.fastv_diff_stage2_diversity_gamma,
+                        "fastv_prune_layers": args.fastv_prune_layers,
+                        **fastv_debug_metadata(model, input_ids, output_ids),
                     },
                 }
             )
@@ -262,6 +418,13 @@ if __name__ == "__main__":
         default=0.20,
         help="diversity-aware greedy 的去重惩罚强度；当前第一、第二阶段共用。",
     )
+    parser.add_argument(
+        "--fastv-prune-layers",
+        type=str,
+        default=None,
+        help="可选 N 阶段剪枝层覆盖，例如 '2,5' 或 '2,5,9,13'。若不设置，则使用模型 preset 或默认 FastV schedule。",
+    )
+    parser.add_argument("--fastv-prune-schedule", type=str, default=None, help="显式 N 阶段 schedule，例如 '2:420,5:300' 或 '2:700,5:500,9:350,13:200'。")
     args = parser.parse_args()
 
     eval_model(args)

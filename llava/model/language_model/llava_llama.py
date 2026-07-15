@@ -29,6 +29,18 @@ from ..llava_arch import LlavaMetaModel, LlavaMetaForCausalLM
 class LlavaConfig(LlamaConfig):
     model_type = "llava"
 
+    def __init__(self, **kwargs):
+        kwargs.setdefault("attention_dropout", 0.0)
+        kwargs.setdefault("attention_bias", False)
+        kwargs.setdefault("mlp_bias", False)
+        super().__init__(**kwargs)
+        if not hasattr(self, "attention_dropout"):
+            self.attention_dropout = 0.0
+        if not hasattr(self, "attention_bias"):
+            self.attention_bias = False
+        if not hasattr(self, "mlp_bias"):
+            self.mlp_bias = False
+
 
 class LlavaLlamaModel(LlavaMetaModel, LlamaModel):
     config_class = LlavaConfig
@@ -66,6 +78,8 @@ class LlavaLlamaForCausalLM(LlamaForCausalLM, LlavaMetaForCausalLM):
         output_hidden_states: Optional[bool] = None,
         images: Optional[torch.FloatTensor] = None,
         return_dict: Optional[bool] = None,
+        cache_position: Optional[torch.LongTensor] = None,
+        **kwargs,
     ) -> Union[Tuple, CausalLMOutputWithPast]:
 
         if inputs_embeds is None:
@@ -85,7 +99,7 @@ class LlavaLlamaForCausalLM(LlamaForCausalLM, LlavaMetaForCausalLM):
                 images
             )
 
-        return super().forward(
+        forward_kwargs = dict(
             input_ids=input_ids,
             attention_mask=attention_mask,
             position_ids=position_ids,
@@ -95,8 +109,12 @@ class LlavaLlamaForCausalLM(LlamaForCausalLM, LlavaMetaForCausalLM):
             use_cache=use_cache,
             output_attentions=output_attentions,
             output_hidden_states=output_hidden_states,
-            return_dict=return_dict
+            return_dict=return_dict,
+            **kwargs,
         )
+        if cache_position is not None:
+            forward_kwargs["cache_position"] = cache_position
+        return super().forward(**forward_kwargs)
 
     def prepare_inputs_for_generation(self, input_ids, past_key_values=None, inputs_embeds=None, **kwargs):
         images = kwargs.pop("images", None)
@@ -107,5 +125,24 @@ class LlavaLlamaForCausalLM(LlamaForCausalLM, LlavaMetaForCausalLM):
             _inputs['images'] = images
         return _inputs
 
-AutoConfig.register("llava", LlavaConfig)
-AutoModelForCausalLM.register(LlavaConfig, LlavaLlamaForCausalLM)
+def _register_llava_auto_classes():
+    try:
+        AutoConfig.register("llava", LlavaConfig, exist_ok=True)
+    except TypeError:
+        try:
+            AutoConfig.register("llava", LlavaConfig)
+        except ValueError as exc:
+            if "already used" not in str(exc):
+                raise
+
+    try:
+        AutoModelForCausalLM.register(LlavaConfig, LlavaLlamaForCausalLM, exist_ok=True)
+    except TypeError:
+        try:
+            AutoModelForCausalLM.register(LlavaConfig, LlavaLlamaForCausalLM)
+        except ValueError as exc:
+            if "already used" not in str(exc):
+                raise
+
+
+_register_llava_auto_classes()
