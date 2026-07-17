@@ -35,6 +35,17 @@ sparsevlm_prune_schedule() {
     llava_onevision:292) echo "2:439,5:304,13:198" ;;
     llava_onevision:729) echo "2:729,5:729,13:729" ;;
 
+    # LLaVA-1.6 34B (Yi-34B, 60 layers -> prune layers 2,11,28; 1176 reference
+    # vision tokens per SparseVLM+ Table 3).  Stage-2/3 targets come from the
+    # 576-token LLaVA-1.5 reference table interpolated at the 576-equivalent
+    # keep level and scaled by 1176/576; stage-1 is solved so the layer-weighted
+    # average keep over 60 layers matches the keep setting.  Targets are scaled
+    # by n_img/1176 at runtime (AnyRes unpadding makes n_img vary slightly).
+    llava_16:384) echo "2:717,11:397,28:234" ;;
+    llava_16:256) echo "2:629,11:212,28:117" ;;
+    llava_16:128) echo "2:321,11:68,28:40" ;;
+    llava_16:1176) echo "2:1176,11:1176,28:1176" ;;
+
     convllava:64)  echo "2:63,6:34,15:20" ;;
     convllava:96) echo "2:240,6:54,15:28" ;;
     convllava:128) echo "2:238,6:108,15:60" ;;

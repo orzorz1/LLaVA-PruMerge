@@ -10,6 +10,7 @@
 |---|---|---|---|---:|---|---|
 | Qwen2.5-VL 7B | `Qwen/Qwen2.5-VL-7B-Instruct` | `checkpoints/qwen2.5-vl-7b-instruct` | HF processor | 1296 | 512, 384, 256 | 2, 5, 13 |
 | LLaVA-OneVision 7B | `llava-hf/llava-onevision-qwen2-7b-ov-hf` | `checkpoints/llava-onevision-qwen2-7b-ov-hf` | HF processor；原始 `lmms-lab/llava-onevision-qwen2-7b-ov` 会被拒绝 | 729 preset | 保留 40%, 30%, 20% | 2, 5, 13 |
+| LLaVA-1.6 34B | `llava-hf/llava-v1.6-34b-hf` | `checkpoints/llava-v1.6-34b-hf` | HF processor；原始 `liuhaotian/llava-v1.6-34b` 会被拒绝 | 1176（builder 固定 `image_grid_pinpoints=[[336,336]]`） | 384, 256, 128 | 2, 11, 28 |
 | ConvLLaVA 7B | `ConvLLaVA/ConvLLaVA-sft-1536`；官方 Model Zoo 中 1536 分辨率 SFT 权重 | `checkpoints/convllava-7b` | native LLaVA runner；不要走 HF AutoProcessor | 576 | 192, 128, 96, 64 | 2, 6, 15 |
 | Cambrian-1 13B | Cambrian-1 官方发布；若使用 HF 封装可参考 `nyu-visionx/cambrian-13b` | `checkpoints/cambrian-13b` | 默认 HF processor；LLaVA-compatible checkpoint 可手动切 native runner | 576 | 192, 128, 96, 64 | 2, 8, 19 |
 
@@ -26,11 +27,19 @@ scaled_layer = round_half_up(reference_layer * new_num_layers / 32)
 ```text
 llava/model/language_model/qwen25_vl_diff.py
 llava/model/language_model/llava_onevision_diff.py
+llava/model/language_model/llava_next_diff.py
 llava/model/language_model/convllava_diff.py
 llava/model/language_model/cambrian_diff.py
 ```
 
-`llava/model/builder_diff.py` 会根据 `MODEL_PATH` 或路径最后一级名称自动匹配 preset。路径名里包含这些关键词即可触发对应配置：`qwen2.5-vl`、`llava-onevision`、`convllava`、`cambrian`。
+`llava/model/builder_diff.py` 会根据 `MODEL_PATH` 或路径最后一级名称自动匹配 preset。路径名里包含这些关键词即可触发对应配置：`qwen2.5-vl`、`llava-onevision`、`llava-v1.6`/`llava-1.6`/`llava-next-34b`、`convllava`、`cambrian`。
+
+LLaVA-1.6 34B 补充说明：
+
+- 必须使用 Transformers-native 的 `llava-hf/llava-v1.6-34b-hf`（`model_type=llava_next`，`LlavaNextForConditionalGeneration`）。原始 `liuhaotian/llava-v1.6-34b` 是旧 LLaVA-NeXT 格式，builder 会直接拒绝。
+- SparseVLM+ Table 3 固定原始视觉 token 数为 1176。builder 默认把 `image_grid_pinpoints` 钉为 `[[336,336]]`（576 base + 24x25 tile = 1176）；AnyRes unpad 使非正方形图片 token 略少于 1176，剪枝表通过 `prune_schedule_ref_image_len=1176` 按 `n_img/1176` 缩放。设 `LLAVA16_IMAGE_GRID_PINPOINTS=default` 可保留 checkpoint 的动态网格。
+- Yi-34B decoder 共 60 层，参考层 `(2, 6, 15)` 缩放为 `(2, 11, 28)`。
+- 34B bf16 权重约 68GB：A100-80G 单卡一 worker；小卡用 `NUM_GPUS=1 GPU_IDS="0+1" DEVICE_MAP=auto` 让 accelerate 把单 worker 切到多张卡。
 
 ## 评测入口选择
 
