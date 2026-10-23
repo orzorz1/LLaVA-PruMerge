@@ -9,6 +9,7 @@ Use ``model.generate(..., use_cache=False)`` — KV cache is incompatible with i
 """
 
 from typing import List, Optional, Tuple, Union
+import functools
 import inspect
 import os
 import types
@@ -403,6 +404,15 @@ def _compute_llama_position_embeddings(model, hidden_states, position_ids):
         rotary_emb = getattr(model.layers[0].self_attn, "rotary_emb", None)
     if rotary_emb is None or position_ids is None:
         return None
+    params = inspect.signature(rotary_emb.forward).parameters
+    if "seq_len" in params and "position_ids" not in params:
+        # Video-LLaVA's transformers 4.31 returns a full cached rotary table;
+        # newer backbones return embeddings already indexed by position_ids.
+        table_length = int(position_ids.max().item()) + 1
+        cos, sin = rotary_emb(hidden_states, seq_len=table_length)
+        cos = cos.reshape(-1, cos.shape[-1])
+        sin = sin.reshape(-1, sin.shape[-1])
+        return cos[position_ids], sin[position_ids]
     try:
         return rotary_emb(hidden_states, position_ids)
     except TypeError:
@@ -420,8 +430,12 @@ def _wrap_base_forward_with_position_embeddings(original_forward):
         original_layer_forwards = []
 
         def _make_layer_forward(orig_fwd):
+            params = inspect.signature(orig_fwd).parameters
+            accepts_positions = "position_embeddings" in params or any(
+                param.kind == inspect.Parameter.VAR_KEYWORD for param in params.values()
+            )
             def layer_forward(hidden_states, *layer_args, **layer_kwargs):
-                if layer_kwargs.get("position_embeddings") is None:
+                if accepts_positions and layer_kwargs.get("position_embeddings") is None:
                     pos_ids = layer_kwargs.get("position_ids")
                     if pos_ids is None:
                         pos_ids = kwargs.get("position_ids")
@@ -512,6 +526,7 @@ def patch_llama_rotary_emb_for_fastv(llama_inner: LlamaModel, rope_table_len: in
             continue
         orig_forward = rope.forward
 
+        @functools.wraps(orig_forward)
         def _wrapped_fwd(
             *args,
             __orig=orig_forward,
@@ -571,15 +586,18 @@ class LlamaModelFastVDiff(LlamaModel):
         so we call the saved original unbound forward instead.
         """
         base_forward = getattr(self, "_fastv_base_forward", None)
-        if base_forward is not None:
-            try:
-                sig = inspect.signature(base_forward)
-                if not any(p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()):
-                    fwd_kwargs = {k: v for k, v in fwd_kwargs.items() if k in sig.parameters}
-            except (TypeError, ValueError):
-                pass
+        unbound = base_forward is not None
+        if not unbound:
+            base_forward = super().forward
+        try:
+            sig = inspect.signature(base_forward)
+            if not any(p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()):
+                fwd_kwargs = {k: v for k, v in fwd_kwargs.items() if k in sig.parameters}
+        except (TypeError, ValueError):
+            pass
+        if unbound:
             return base_forward(self, **fwd_kwargs)
-        return super().forward(**fwd_kwargs)
+        return base_forward(**fwd_kwargs)
 
     def forward(
         self,
@@ -836,9 +854,10 @@ class LlamaModelFastVDiff(LlamaModel):
             try:
                 params = inspect.signature(decoder_layer.forward).parameters
                 accepts_kwargs = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
-                pos_emb = _compute_position_embeddings(cur_hidden_states)
-                if pos_emb is not None and (accepts_kwargs or "position_embeddings" in params):
-                    layer_kwargs["position_embeddings"] = pos_emb
+                if accepts_kwargs or "position_embeddings" in params:
+                    pos_emb = _compute_position_embeddings(cur_hidden_states)
+                    if pos_emb is not None:
+                        layer_kwargs["position_embeddings"] = pos_emb
                 if not accepts_kwargs:
                     layer_kwargs = {k: v for k, v in layer_kwargs.items() if k in params}
             except (TypeError, ValueError):
