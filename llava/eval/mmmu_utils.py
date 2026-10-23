@@ -183,12 +183,17 @@ def build_prompt(sample: Dict, multi_image_count: int = 1) -> Dict:
         res["all_choices"] = all_choices
         res["final_input_prompt"] = (
             f"{question}\n{option_text}\n"
-            "Answer with the option's letter from the given choices directly."
+            "Respond with only the option letter from the given choices. "
+            "Do not include any other text."
         )
     else:
         res["index2ans"] = {}
         res["all_choices"] = []
-        res["final_input_prompt"] = f"{question}\nAnswer the question using a single word or phrase."
+        res["final_input_prompt"] = (
+            f"{question}\n"
+            "Respond with only the final short answer. Do not include explanations, reasoning, "
+            "or an 'Answer:' prefix. Include units only if they are required."
+        )
     return res
 
 
@@ -245,6 +250,17 @@ def parse_multi_choice_response(response: str, all_choices: Sequence[str], index
     if response is None:
         return all_choices[0]
     response = str(response)
+    choices_pattern = "".join(re.escape(choice) for choice in all_choices)
+    explicit_patterns = [
+        rf"(?:answer|final answer|the answer is)\s*[:：]?\s*[\(\[]?([{choices_pattern}])[\)\]]?",
+        rf"^\s*[\(\[]?([{choices_pattern}])[\)\]]?\s*$",
+    ]
+    for pattern in explicit_patterns:
+        matches = re.findall(pattern, response, flags=re.IGNORECASE)
+        if matches:
+            pred = matches[-1].upper()
+            if pred in all_choices:
+                return pred
     for char in [",", ".", "!", "?", ";", ":", "'"]:
         response = response.strip(char)
     padded_response = f" {response} "

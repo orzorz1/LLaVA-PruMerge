@@ -176,8 +176,10 @@ def get_all_diff_backbone_specs() -> Tuple[DiffBackboneSpec, ...]:
     from .llava_next_diff import LLAVA_NEXT_34B_DIFF_SPEC
     from .llava_onevision_diff import LLAVA_ONEVISION_DIFF_SPEC
     from .qwen25_vl_diff import QWEN25_VL_DIFF_SPEC
+    from .videollava_diff import VIDEOLLAVA_DIFF_SPEC
 
     return (
+        VIDEOLLAVA_DIFF_SPEC,
         QWEN25_VL_DIFF_SPEC,
         LLAVA_ONEVISION_DIFF_SPEC,
         LLAVA_NEXT_34B_DIFF_SPEC,
