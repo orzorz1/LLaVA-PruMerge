@@ -213,6 +213,117 @@ def _patch_convllava_vision_tower_path(backbone_spec, config, model_path):
     return config
 
 
+def _hf_hub_cache_dir() -> str:
+    env_cache = os.environ.get("HF_HUB_CACHE", "").strip()
+    if env_cache:
+        return os.path.abspath(os.path.expanduser(env_cache))
+    hf_home = os.environ.get("HF_HOME", "").strip()
+    if hf_home:
+        return os.path.join(os.path.abspath(os.path.expanduser(hf_home)), "hub")
+    return os.path.join(os.path.expanduser("~"), ".cache", "huggingface", "hub")
+
+
+def register_local_dir_in_hf_hub_cache(repo_id: str, local_dir: str, revision_hash=None) -> str:
+    """Register a ``hf download --local-dir`` folder into the HF hub cache.
+
+    Newer ``huggingface_hub`` (e.g. 1.8) only resolves offline ``revision=main``
+    via ``refs/main`` -> ``snapshots/<40-hex-hash>/...``.  The hash must be a
+    pure 40-char hex string, and ``refs/main`` must not contain a trailing
+    newline that would break the snapshot path lookup.
+    """
+    local_dir = os.path.abspath(os.path.expanduser(local_dir))
+    if not os.path.isdir(local_dir):
+        raise FileNotFoundError(f"local HF repo dir not found: {local_dir}")
+
+    # Stable fake commit derived from path so reruns are idempotent.
+    import hashlib
+
+    digest = hashlib.sha1(f"{repo_id}:{local_dir}".encode("utf-8")).hexdigest()
+    rev = revision_hash or digest
+    if len(rev) != 40 or any(ch not in "0123456789abcdef" for ch in rev):
+        raise ValueError(f"revision_hash must be 40 lowercase hex chars, got {rev!r}")
+
+    cache = _hf_hub_cache_dir()
+    repo_folder = os.path.join(cache, "models--" + repo_id.replace("/", "--"))
+    snap = os.path.join(repo_folder, "snapshots", rev)
+    refs = os.path.join(repo_folder, "refs")
+    os.makedirs(refs, exist_ok=True)
+    os.makedirs(snap, exist_ok=True)
+
+    linked = 0
+    for name in os.listdir(local_dir):
+        src = os.path.join(local_dir, name)
+        if not os.path.isfile(src):
+            continue
+        dest = os.path.join(snap, name)
+        if os.path.lexists(dest):
+            os.remove(dest)
+        os.symlink(src, dest)
+        linked += 1
+    if linked == 0:
+        raise FileNotFoundError(f"no files to register under {local_dir}")
+
+    # Critical: no trailing newline. huggingface_hub reads refs with f.read()
+    # and does not strip, so a newline makes the snapshot path miss.
+    with open(os.path.join(refs, "main"), "w", encoding="utf-8") as f:
+        f.write(rev)
+    print(f"[HF-cache] registered {repo_id} -> {local_dir} (rev={rev}, files={linked})")
+    return snap
+
+
+def _ensure_cambrian_vision_towers_cached(model_path: str) -> None:
+    """Map common Cambrian vision-tower local dirs into HF hub cache for offline open_clip/transformers loads."""
+    root = os.getcwd()
+    model_dir = os.path.abspath(os.path.expanduser(model_path)) if os.path.isdir(os.path.expanduser(model_path)) else root
+    parent = os.path.dirname(model_dir)
+
+    # repo_id -> candidate local directories (first existing wins)
+    mapping = {
+        "openai/clip-vit-large-patch14-336": (
+            os.environ.get("CAMBRIAN_CLIP_PATH", "").strip(),
+            os.path.join(root, "checkpoints", "clip-vit-large-patch14-336"),
+            os.path.join(root, "openai", "clip-vit-large-patch14-336"),
+            os.path.join(parent, "clip-vit-large-patch14-336"),
+        ),
+        "facebook/dinov2-giant": (
+            os.environ.get("CAMBRIAN_DINO_PATH", "").strip(),
+            os.path.join(root, "checkpoints", "dinov2-giant"),
+            os.path.join(root, "facebook", "dinov2-giant"),
+            os.path.join(parent, "dinov2-giant"),
+        ),
+        "timm/ViT-SO400M-14-SigLIP-384": (
+            os.environ.get("CAMBRIAN_SIGLIP_PATH", "").strip(),
+            os.path.join(root, "checkpoints", "ViT-SO400M-14-SigLIP-384"),
+            os.path.join(parent, "ViT-SO400M-14-SigLIP-384"),
+        ),
+        "laion/CLIP-convnext_xxlarge-laion2B-s34B-b82K-augreg-soup": (
+            os.environ.get("CAMBRIAN_CONVNEXT_PATH", "").strip(),
+            os.path.join(root, "checkpoints", "CLIP-convnext-xxlarge"),
+            os.path.join(root, "checkpoints", "CLIP-convnext_xxlarge-laion2B-s34B-b82K-augreg-soup"),
+            os.path.join(parent, "CLIP-convnext-xxlarge"),
+        ),
+    }
+
+    for repo_id, candidates in mapping.items():
+        local = None
+        for cand in candidates:
+            if not cand:
+                continue
+            cand = os.path.abspath(os.path.expanduser(cand))
+            # transformers CLIP/DINO need config.json; open_clip needs open_clip_config.json
+            if os.path.isfile(os.path.join(cand, "config.json")) or os.path.isfile(
+                os.path.join(cand, "open_clip_config.json")
+            ):
+                local = cand
+                break
+        if local is None:
+            continue
+        try:
+            register_local_dir_in_hf_hub_cache(repo_id, local)
+        except Exception as exc:
+            print(f"[HF-cache][WARN] failed to register {repo_id} from {local}: {exc}")
+
+
 def _import_cambrian_registration():
     root = os.path.abspath(os.getcwd())
     candidates = []
@@ -599,8 +710,7 @@ def load_pretrained_model_diff(
                 )
             _, patch_llama_like_model_fastv_diff = _llama_diff_patchers()
             schedule_ref_image_len = getattr(backbone_spec, "prune_schedule_ref_image_len", None)
-            patch_llama_like_model_fastv_diff(
-                decoder,
+            patch_kwargs = dict(
                 fastv_k=fastv_k,
                 fastv_r=fastv_r,
                 sys_len=fastv_sys_len,
@@ -615,6 +725,11 @@ def load_pretrained_model_diff(
                 fastv_prune_schedule=backbone_prune_schedule,
                 fastv_prune_schedule_ref_image_len=schedule_ref_image_len,
             )
+            # Only OneVision uses ratio scaling today; older llama_model_diff copies
+            # may not accept this kwarg yet.
+            if schedule_ref_image_len is not None:
+                patch_kwargs["fastv_prune_schedule_ref_image_len"] = schedule_ref_image_len
+            patch_llama_like_model_fastv_diff(decoder, **patch_kwargs)
             print(
                 f"[FastV+diff] external backbone preset={backbone_spec.name}, decoder={decoder_path}, "
                 f"image_len={fastv_image_len}, keep_tokens={keep_tokens}, schedule={backbone_prune_schedule}"
@@ -644,8 +759,36 @@ def load_pretrained_model_diff(
                         "CPU float16 Conv3d is unsupported (compute_columns3d / Half)."
                     )
 
+            if backbone_spec.name == "cambrian-1-13b":
+                from llava.model.language_model.llama_model_diff import patch_cambrian_generate_for_fastv
+
+                patch_cambrian_generate_for_fastv(model)
+
     image_processor = None
-    if backbone_spec is not None and not use_native_llava_loader:
+    if backbone_spec is not None and backbone_spec.name == "cambrian-1-13b":
+        # Official Cambrian is LLaVA-style with multiple vision towers, not AutoProcessor/chat_template.
+        _ensure_cambrian_vision_towers_cached(model_path)
+        mm_use_im_start_end = getattr(model.config, "mm_use_im_start_end", False)
+        mm_use_im_patch_token = getattr(model.config, "mm_use_im_patch_token", True)
+        if mm_use_im_patch_token:
+            tokenizer.add_tokens([DEFAULT_IMAGE_PATCH_TOKEN], special_tokens=True)
+        if mm_use_im_start_end:
+            tokenizer.add_tokens([DEFAULT_IM_START_TOKEN, DEFAULT_IM_END_TOKEN], special_tokens=True)
+        model.resize_token_embeddings(len(tokenizer))
+
+        if not hasattr(model, "get_vision_tower_aux_list"):
+            raise RuntimeError(
+                "Cambrian model is missing get_vision_tower_aux_list(). "
+                "Ensure the official cambrian package is importable (CAMBRIAN_CODE_PATH / third_party/cambrian)."
+            )
+        vision_tower_aux_list = model.get_vision_tower_aux_list()
+        for vision_tower_aux in vision_tower_aux_list:
+            if not vision_tower_aux.is_loaded:
+                vision_tower_aux.load_model()
+            vision_tower_aux.to(device=device, dtype=torch.float16)
+        image_processor = [vision_tower_aux.image_processor for vision_tower_aux in vision_tower_aux_list]
+        print(f"[Cambrian] loaded {len(image_processor)} vision-tower image processors")
+    elif backbone_spec is not None and not use_native_llava_loader:
         image_processor = transformers.AutoProcessor.from_pretrained(model_path, trust_remote_code=True)
         if backbone_spec.name == "llava-1.6-34b":
             _apply_llava16_fixed_grid(model, image_processor)
@@ -671,8 +814,7 @@ def load_pretrained_model_diff(
             schedule_ref_image_len = (
                 getattr(backbone_spec, "prune_schedule_ref_image_len", None) if backbone_spec is not None else None
             )
-            configure_llama_fastv_diff(
-                model.model,
+            configure_kwargs = dict(
                 fastv_k=fastv_k,
                 fastv_r=fastv_r,
                 sys_len=fastv_sys_len,
@@ -687,6 +829,9 @@ def load_pretrained_model_diff(
                 fastv_prune_schedule=backbone_prune_schedule,
                 fastv_prune_schedule_ref_image_len=schedule_ref_image_len,
             )
+            if schedule_ref_image_len is not None:
+                configure_kwargs["fastv_prune_schedule_ref_image_len"] = schedule_ref_image_len
+            configure_llama_fastv_diff(model.model, **configure_kwargs)
             print(
                 f"[FastV+diff] enabled: k={fastv_k}, r={fastv_r}, sys_len={fastv_sys_len}, "
                 f"image_len={fastv_image_len}, keep_tokens={max(1, int(round(fastv_image_len * (1.0 - fastv_r))))}, "

@@ -72,6 +72,7 @@ def fastv_diff_image_scores(
     *,
     lambda_tt: float = 1.0,
     question_row_index: int = -1,
+    candidate_local_indices: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """
     串行双差分打分：先 query-to-token，再 query-guided token-to-token。
@@ -98,17 +99,35 @@ def fastv_diff_image_scores(
     device = attn_avg.device
     dtype = attn_avg.dtype
 
+    if candidate_local_indices is not None:
+        candidate_local_indices = candidate_local_indices.to(device=device, dtype=torch.long)
+        candidate_local_indices = candidate_local_indices[
+            (candidate_local_indices >= 0) & (candidate_local_indices < n_eff)
+        ].unique(sorted=True)
+        if candidate_local_indices.numel() == 0:
+            return torch.zeros(0, device=device, dtype=dtype)
+        candidate_global_indices = candidate_local_indices + img_start
+    else:
+        candidate_global_indices = None
+
     # ---- 第一步：r_i — 问题→图像，先找问题直接相关的 token ----
     n_q = L - img_end
     if n_q > 0:
-        q_to_img = attn_avg[img_end:, img_start:img_end]         # [n_q, n_eff]
-        q_col_sums = q_to_img.sum(dim=0)                         # [n_eff]
-        r = _ate_diff_1d(q_col_sums)                             # [n_eff]
+        if candidate_global_indices is not None:
+            q_to_img = attn_avg[img_end:].index_select(1, candidate_global_indices)
+        else:
+            q_to_img = attn_avg[img_end:, img_start:img_end]      # [n_q, n_eff]
+        q_col_sums = q_to_img.sum(dim=0)
+        r = _ate_diff_1d(q_col_sums)
     else:
-        r = torch.zeros(n_eff, device=device, dtype=dtype)
+        score_len = int(candidate_local_indices.numel()) if candidate_global_indices is not None else n_eff
+        r = torch.zeros(score_len, device=device, dtype=dtype)
 
     # ---- 第二步：c_i — 用 r 加权的 token-token，找与目标紧密关联的区域 ----
-    m = attn_avg[img_start:img_end, img_start:img_end]           # [n_eff, n_eff]
+    if candidate_global_indices is not None:
+        m = attn_avg.index_select(0, candidate_global_indices).index_select(1, candidate_global_indices)
+    else:
+        m = attn_avg[img_start:img_end, img_start:img_end]       # [n_eff, n_eff]
     m_sym = (m + m.transpose(0, 1)) / 2.0                        # [n_eff, n_eff]
 
     tau = max(float(_SOFTMAX_TAU), 1e-6)
@@ -174,6 +193,7 @@ def fastv_image_topk_indices_diverse(
     lambda_tt: float = 1.0,
     question_row_index: int = -1,
     gamma: float = SECOND_STAGE_DIVERSITY_GAMMA,
+    candidate_local_indices: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """使用相关性 + 多样性贪心挑选视觉 token。"""
     device = attn_avg.device
@@ -187,6 +207,30 @@ def fastv_image_topk_indices_diverse(
     if n_eff == 0:
         return torch.tensor([], device=device, dtype=torch.long)
 
+    if candidate_local_indices is not None:
+        candidate_local_indices = candidate_local_indices.to(device=device, dtype=torch.long)
+        candidate_local_indices = candidate_local_indices[
+            (candidate_local_indices >= 0) & (candidate_local_indices < n_eff)
+        ]
+        if candidate_local_indices.numel() == 0:
+            return torch.tensor([], device=device, dtype=torch.long)
+        candidate_local_indices = candidate_local_indices.unique(sorted=True)
+        k = min(k, int(candidate_local_indices.numel()))
+
+    if use_diff and candidate_local_indices is not None:
+        candidate_scores = fastv_diff_image_scores(
+            attn_avg,
+            sys_len,
+            n_img,
+            lambda_tt=lambda_tt,
+            question_row_index=question_row_index,
+            candidate_local_indices=candidate_local_indices,
+        )
+        candidate_hidden = image_hidden[:n_eff][candidate_local_indices]
+        top_candidate_local = _diverse_greedy_topk_indices(candidate_scores, candidate_hidden, k, gamma=gamma)
+        top_local = candidate_local_indices[top_candidate_local]
+        return top_local + img_start
+
     if use_diff:
         scores = fastv_diff_image_scores(
             attn_avg,
@@ -199,5 +243,11 @@ def fastv_image_topk_indices_diverse(
         qi = question_row_index % l_max
         scores = attn_avg[qi, img_start:img_end]
 
-    top_local = _diverse_greedy_topk_indices(scores, image_hidden[:n_eff], k, gamma=gamma)
+    if candidate_local_indices is not None:
+        candidate_scores = scores[candidate_local_indices]
+        candidate_hidden = image_hidden[:n_eff][candidate_local_indices]
+        top_candidate_local = _diverse_greedy_topk_indices(candidate_scores, candidate_hidden, k, gamma=gamma)
+        top_local = candidate_local_indices[top_candidate_local]
+    else:
+        top_local = _diverse_greedy_topk_indices(scores, image_hidden[:n_eff], k, gamma=gamma)
     return top_local + img_start

@@ -148,7 +148,8 @@ mmmu      -> scripts/eval_diff/mmmu_parallel.sh 自带评测
 `ai2d`/`mmvp`/`chartqa` 三个数据集经过官方对齐核查后做了如下修正：
 
 - **AI2D**：官方数据集的 `answer` 字段是选项在 `options` 列表中的整数索引（而不是字母本身）。`scripts/prepare_sparsevlm_plus_datasets.py` 现在会把索引转换成字母（如 `answer=2` -> `"C"`）再写入 `metadata.jsonl`，与模型被要求输出的选项字母对齐。**旧的 `playground/data/eval/ai2d/metadata.jsonl` 是用索引数字当 ground truth 生成的，必须重新跑 `download_sparsevlm_plus_datasets.py` 才能生效**（已跑过的推理结果 `answers.jsonl` 不受影响，可以复用，只需重新生成 metadata 再重新评测）。
-- **MMVP**：官方数据集的选项字段是 `Options`（字符串 `"(a) foo (b) bar"`，不是 list），正确答案字段是 `Correct Answer`（格式 `"(a)"`/`"(b)"`）。现在会解析成规范的 "A. foo\nB. bar" prompt 格式，并把 `Correct Answer` 转成字母 ground truth。**同样需要重新跑 `download_sparsevlm_plus_datasets.py` 才能生效**（prompt 格式和 metadata 都变了，需要重新生成，也建议重新推理以匹配新 prompt）。
+- **MMVP**：官方 HF 上的 `MMVP/MMVP` 是 **imagefolder-only**（只有 `image`，没有 `Question`/`Options`），会生成全相同的 fallback prompt。现已改为 `lmms-lab-eval/MMVP`（带标注 + 两处 GT 修正）。**必须 `--force-download` 重下并重新推理**。选项字段是 `Options`（字符串 `"(a) foo (b) bar"`），正确答案是 `Correct Answer`（`"(a)"`/`"(b)"`），会解析成 "A. foo\nB. bar" 并写入字母 GT。
+  评测时主指标使用 MMVP 官方/论文口径的 paired accuracy：300 个问题按相邻两题组成 150 个 pair，只有同一 pair 的两题都答对才计为正确；`metric.json` 中额外保留 `single_question_accuracy` 作为辅助诊断。
 - **ChartQA**：官方标准是 Relaxed Accuracy（数值型答案容忍 5% 相对误差，非数值答案精确匹配忽略大小写），而不是严格字符串匹配。`scripts/eval_sparsevlm_plus_jsonl.py` 新增 `--dataset-name` 参数，`eval_result.sh` 会自动传入数据集名；当值为 `chartqa` 时走 relaxed accuracy 判定，其余数据集判定逻辑不变。**只是评测脚本变了，`questions.jsonl`/`metadata.jsonl` 不受影响，已有的 `answers.jsonl` 可以直接用新代码重新评测，无需重跑推理或重新下载数据。**
 
 MathVista 走官方对齐的评测：prompt 直接用数据集自带的官方 `query` 字段（含 `Hint:`），评测复刻官方 `extract_answer` + `normalize_extracted_answer` + `safe_equal`。其中答案抽取的兜底步骤会调用 OpenAI，因此运行 mathvista 评测前需要设置环境变量：

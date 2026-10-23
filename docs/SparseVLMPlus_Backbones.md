@@ -9,10 +9,10 @@
 | Backbone | 下载来源 | 建议本地路径 | 评测入口 | 原始视觉 token 数 | 论文保留设置 | 按层数缩放后的剪枝层 |
 |---|---|---|---|---:|---|---|
 | Qwen2.5-VL 7B | `Qwen/Qwen2.5-VL-7B-Instruct` | `checkpoints/qwen2.5-vl-7b-instruct` | HF processor | 1296 | 512, 384, 256 | 2, 5, 13 |
-| LLaVA-OneVision 7B | `llava-hf/llava-onevision-qwen2-7b-ov-hf` | `checkpoints/llava-onevision-qwen2-7b-ov-hf` | HF processor；原始 `lmms-lab/llava-onevision-qwen2-7b-ov` 会被拒绝 | 729 preset | 保留 40%, 30%, 20% | 2, 5, 13 |
+| LLaVA-OneVision 7B | `llava-hf/llava-onevision-qwen2-7b-ov-hf` | `checkpoints/llava-onevision-qwen2-7b-ov-hf` | HF processor；原始 `lmms-lab/llava-onevision-qwen2-7b-ov` 会被拒绝 | 729 preset（AnyRes 运行时按 `n_img/729` 缩放 schedule） | 保留 40%, 30%, 20% | 2, 5, 13 |
 | LLaVA-1.6 34B | `llava-hf/llava-v1.6-34b-hf` | `checkpoints/llava-v1.6-34b-hf` | HF processor；原始 `liuhaotian/llava-v1.6-34b` 会被拒绝 | 1176（builder 固定 `image_grid_pinpoints=[[336,336]]`） | 384, 256, 128 | 2, 11, 28 |
 | ConvLLaVA 7B | `ConvLLaVA/ConvLLaVA-sft-1536`；官方 Model Zoo 中 1536 分辨率 SFT 权重 | `checkpoints/convllava-7b` | native LLaVA runner；不要走 HF AutoProcessor | 576 | 192, 128, 96, 64 | 2, 6, 15 |
-| Cambrian-1 13B | Cambrian-1 官方发布；若使用 HF 封装可参考 `nyu-visionx/cambrian-13b` | `checkpoints/cambrian-13b` | 默认 HF processor；LLaVA-compatible checkpoint 可手动切 native runner | 576 | 192, 128, 96, 64 | 2, 8, 19 |
+| Cambrian-1 13B | Cambrian-1 官方发布；若使用 HF 封装可参考 `nyu-visionx/cambrian-13b` | `checkpoints/cambrian-13b` | native LLaVA-style runner（多视觉塔；不要走 HF chat_template） | 576 | 192, 128, 96, 64 | 2, 8, 19 |
 
 剪枝层号是代码中的 0-index layer id。第一段剪枝固定在 `layer=2`；后两段从 SparseVLM 32 层参考 `(2, 6, 15)` 按总 decoder 深度比例迁移：
 
@@ -108,10 +108,12 @@ bash scripts/eval_diff/hf_jsonl_parallel.sh
 ```bash
 pip install -e ".[eval]"
 pip install qwen-vl-utils
-pip install "numpy<2" "protobuf==3.20.3" "transformers==4.49.0" "accelerate==0.21.0" datasets pillow timm
+pip install "numpy<2" "protobuf==3.20.3" "transformers==4.49.0" "accelerate==0.26.1" "timm==1.0.15" datasets pillow
 ```
 
-不要使用无上限的 `pip install -U transformers`、`transformers>=4.49.0` 或未固定版本的 `accelerate`。服务器当前如果仍是 `torch==2.0.1`，过新的 `transformers` 会要求更高版本 PyTorch；过新的 `accelerate` 会调用旧 torch 不存在的 `torch.compiler.disable`。这两类问题都会导致 backbone 无法正常加载或生成。
+不要使用无上限的 `pip install -U transformers`、`transformers>=4.49.0` 或未固定版本的 `accelerate`。服务器当前如果仍是 `torch==2.0.1`，过新的 `transformers` 会要求更高版本 PyTorch；而 `transformers==4.49.0` 的 `device_map`/`low_cpu_mem_usage` 路径又要求 `accelerate>=0.26.0`。当前建议固定为 `accelerate==0.26.1`，并由代码里的兼容 shim 处理旧 torch 没有 `torch.compiler.disable` 的问题。
+
+如果 LLaVA-OneVision 报 `cannot import name 'ImageNetInfo' from 'timm.data'`，说明环境还在使用原始 LLaVA 依赖里的旧 `timm==0.6.13`，需要重新安装 `timm==1.0.15`。
 
 同样不要让 pip 自动升级到 NumPy 2。当前 LLaVA 环境里的 `torch==2.0.1`、`scikit-learn==1.2.2` 等二进制包按 NumPy 1.x ABI 构建，若环境中出现 `numpy==2.x`，会报 `numpy.dtype size changed` 或 `_ARRAY_API not found`。如果已经误升级，直接降回 NumPy 1.x：
 
@@ -122,7 +124,7 @@ pip install -i https://pypi.tuna.tsinghua.edu.cn/simple \
 
 ConvLLaVA 当前按本仓库 LLaVA-compatible 原生入口加载，不使用 `AutoProcessor`/`AutoModelForVision2Seq`。如果把它送进 HF 入口，Transformers 会尝试按通用 LLaVA HF 架构解释权重，常见表现是缺少 `preprocessor_config.json` 或随机初始化大量权重，因此当前代码会直接拒绝这条路径。
 
-Cambrian-1 如果依赖自定义模块，请按官方仓库说明安装。Cambrian-1 的 HF checkpoint 使用 `model_type=cambrian_llama`，普通 `transformers==4.49.0` 不会自动识别；需要安装官方 `cambrian` 仓库的 GPU inference 依赖后，才能注册 `CambrianConfig/CambrianLlamaForCausalLM`。这里的适配负责把 diff 剪枝 patch 到 Llama-like decoder 上；如果官方模型结构没有暴露 `layers`、`embed_tokens`、`norm` 等接口，需要在对应 backbone 文件里继续补专用 adapter。
+Cambrian-1 如果依赖自定义模块，请按官方仓库说明安装。Cambrian-1 的 HF checkpoint 使用 `model_type=cambrian_llama`，普通 `transformers==4.49.0` 不会自动识别；需要安装官方 `cambrian` 仓库的 GPU inference 依赖后，才能注册 `CambrianConfig/CambrianLlamaForCausalLM`。评测请走 `native_jsonl_parallel.sh`（`cambrian.sh` 默认）：builder 会加载 4 个 vision tower 的 processor 列表，eval 入口按官方 multi-tower `process_images` + `image_sizes` 推理。不要使用 HF `chat_template` runner。这里的适配负责把 diff 剪枝 patch 到 Llama-like decoder 上；如果官方模型结构没有暴露 `layers`、`embed_tokens`、`norm` 等接口，需要在对应 backbone 文件里继续补专用 adapter。
 
 ## 新增数据集
 
@@ -135,7 +137,7 @@ SparseVLM+ 主实验使用了一些原始 LLaVA-1.5 `playground/data/eval` 包�
 | MathVista | `AI4Math/MathVista` | `testmini` | `playground/data/eval/mathvista` |
 | RealWorldQA | `xai-org/RealworldQA` | `test` | `playground/data/eval/realworldqa` |
 | ChartQA | `HuggingFaceM4/ChartQA` | `test` | `playground/data/eval/chartqa` |
-| MMVP | `MMVP/MMVP` | `train` | `playground/data/eval/mmvp` |
+| MMVP | `lmms-lab-eval/MMVP` | `train` | `playground/data/eval/mmvp` |
 
 一次性准备全部新增数据集：
 

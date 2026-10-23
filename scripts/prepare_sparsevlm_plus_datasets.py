@@ -65,12 +65,19 @@ DATASET_PRESETS = {
         "hf_path": "HuggingFaceM4/ChartQA",
         "split": "test",
         "out_dir": "playground/data/eval/chartqa",
+        # ChartQA official metric compares the raw short answer; discourage prose.
+        "answer_suffix": (
+            "Answer the question using a single word or phrase. "
+            "Output only the final answer (number, name, or short phrase), with no explanation."
+        ),
     },
     "mmvp": {
-        "hf_path": "MMVP/MMVP",
+        # Official ``MMVP/MMVP`` is imagefolder-only (no Question/Options columns).
+        # Use the lmms-eval corrected mirror that merges Questions.csv + GT fixes.
+        "hf_path": "lmms-lab-eval/MMVP",
         "split": "train",
         "out_dir": "playground/data/eval/mmvp",
-        "default_question": "Answer the visual question shown in the image. If choices are shown, answer with the option letter only.",
+        "id_field": "Index",
         # Official MMVP fields don't match the generic CHOICE_KEYS/ANSWER_KEYS:
         # ``Options`` is a single string like "(a) foo (b) bar" (not a list),
         # and ``Correct Answer`` is formatted like "(a)"/"(b)".
@@ -78,6 +85,7 @@ DATASET_PRESETS = {
         "choice_field_parser": "paren_options",
         "answer_field": "Correct Answer",
         "answer_transform": "paren_letter",
+        "require_text_fields": ("Question", "Options", "Correct Answer"),
     },
 }
 
@@ -160,7 +168,8 @@ def build_prompt(
         return f"{question}\n{choices}\nAnswer with the option's letter from the given choices directly."
     if _looks_like_choice_prompt(question):
         return f"{question}\nAnswer with the option's letter from the given choices directly."
-    return f"{question}\nAnswer the question using a single word or phrase."
+    suffix = preset.get("answer_suffix") or "Answer the question using a single word or phrase."
+    return f"{question}\n{suffix}"
 
 
 def _save_image_value(image: Any, image_dir: Path, idx: int) -> Optional[str]:
@@ -290,13 +299,24 @@ def convert_records(
 ) -> None:
     preset = preset or {}
     extra_meta_keys = preset.get("extra_meta_keys", [])
+    require_text_fields = tuple(preset.get("require_text_fields") or ())
     image_dir = out_dir / "images"
     image_dir.mkdir(parents=True, exist_ok=True)
     q_file = out_dir / "questions.jsonl"
     meta_file = out_dir / "metadata.jsonl"
 
+    n_written = 0
     with q_file.open("w", encoding="utf-8") as qf, meta_file.open("w", encoding="utf-8") as mf:
         for idx, row in enumerate(ds):
+            if idx == 0 and require_text_fields:
+                missing = [k for k in require_text_fields if first_value(row, (k,)) in (None, "")]
+                if missing:
+                    raise ValueError(
+                        f"[{name}] required annotation fields missing from HF row: {missing}. "
+                        f"Got keys={sorted(row.keys())}. "
+                        f"If you used image-only ``MMVP/MMVP``, switch to ``lmms-lab-eval/MMVP`` "
+                        f"and re-download with --force-download."
+                    )
             image_name = save_image(row, image_dir, idx)
             question_id = _resolve_question_id(row, preset, name, idx)
             prompt = _resolve_prompt(row, preset, default_question)
@@ -315,8 +335,9 @@ def convert_records(
                 if real_key is not None:
                     meta_record[key] = row[real_key]
             mf.write(json.dumps(meta_record, ensure_ascii=False) + "\n")
+            n_written += 1
 
-    print(f"[{name}] wrote {q_file} and {meta_file}; images in {image_dir}")
+    print(f"[{name}] wrote {n_written} rows to {q_file} and {meta_file}; images in {image_dir}")
 
 
 def convert_dataset(
@@ -337,6 +358,62 @@ def convert_dataset(
     convert_records(name, ds, out_dir, default_question=default_question, preset=preset)
 
 
+# Known short-answer tails we may replace when rewriting local questions offline.
+_KNOWN_SHORT_ANSWER_SUFFIXES = (
+    (
+        "Answer the question using a single word or phrase. "
+        "Output only the final answer (number, name, or short phrase), with no explanation."
+    ),
+    "Answer the question using a single word or phrase.",
+)
+
+
+def _strip_short_answer_suffix(text: str) -> str:
+    text = text.rstrip()
+    for suffix in sorted(_KNOWN_SHORT_ANSWER_SUFFIXES, key=len, reverse=True):
+        if text.endswith(suffix):
+            return text[: -len(suffix)].rstrip()
+    return text
+
+
+def rewrite_local_prompts(name: str, out_dir: Path, preset: Dict[str, Any]) -> None:
+    """Rewrite ``questions.jsonl`` answer suffixes in-place without Hugging Face access.
+
+    Use this when ChartQA (etc.) images/questions already exist on disk but the
+    Hub is offline / unreachable.
+    """
+    q_file = out_dir / "questions.jsonl"
+    if not q_file.exists():
+        raise SystemExit(f"[{name}] missing {q_file}; cannot rewrite prompts offline.")
+
+    new_suffix = preset.get("answer_suffix") or "Answer the question using a single word or phrase."
+    tmp_file = out_dir / "questions.jsonl.tmp"
+    n_total = n_rewritten = n_skipped = 0
+    with q_file.open("r", encoding="utf-8") as src, tmp_file.open("w", encoding="utf-8") as dst:
+        for line in src:
+            if not line.strip():
+                continue
+            record = json.loads(line)
+            n_total += 1
+            text = str(record.get("text", ""))
+            # Leave multiple-choice prompts alone.
+            if "Answer with the option's letter" in text:
+                dst.write(json.dumps(record, ensure_ascii=False) + "\n")
+                n_skipped += 1
+                continue
+            base = _strip_short_answer_suffix(text)
+            updated = f"{base}\n{new_suffix}"
+            if updated != text:
+                n_rewritten += 1
+            record["text"] = updated
+            dst.write(json.dumps(record, ensure_ascii=False) + "\n")
+    tmp_file.replace(q_file)
+    print(
+        f"[{name}] rewrite-local-prompts: total={n_total} rewritten={n_rewritten} "
+        f"skipped_choice={n_skipped} -> {q_file}"
+    )
+
+
 def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument("--dataset", choices=sorted(DATASET_PRESETS) + ["all"], required=True)
@@ -348,6 +425,11 @@ def main() -> None:
         "--default-question",
         default=None,
         help="Fallback question text for datasets whose HF rows only contain images.",
+    )
+    parser.add_argument(
+        "--rewrite-local-prompts",
+        action="store_true",
+        help="Only rewrite answer_suffix in existing questions.jsonl; no Hub download.",
     )
     args = parser.parse_args()
 
@@ -361,11 +443,15 @@ def main() -> None:
                 preset["split"] = args.split
             if args.out_dir:
                 preset["out_dir"] = args.out_dir
+        out_dir = Path(preset["out_dir"])
+        if args.rewrite_local_prompts:
+            rewrite_local_prompts(name, out_dir, preset)
+            continue
         convert_dataset(
             name,
             preset["hf_path"],
             preset["split"],
-            Path(preset["out_dir"]),
+            out_dir,
             args.cache_dir,
             default_question=args.default_question or preset.get("default_question"),
             preset=preset,
