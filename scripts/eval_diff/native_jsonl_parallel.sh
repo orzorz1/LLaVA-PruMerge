@@ -37,6 +37,14 @@ MERGED_JSONL="${MERGED_JSONL:-${OUTPUT_DIR}/answers.jsonl}"
 PART_DIR="${PART_DIR:-${OUTPUT_DIR}/parts}"
 LOG_DIR="${LOG_DIR:-${OUTPUT_DIR}/logs}"
 
+# BASELINE_METHOD selects the eval entry + its method-specific flags.
+#   diff (default)   -> llava.eval.model_vqa_loader_diff (unchanged behavior)
+#   sparsevlm        -> llava.eval.model_vqa_loader_sparsevlm (needs FASTV_PRUNE_SCHEDULE)
+#   sparsevlm_plus   -> llava.eval.model_vqa_loader_sparsevlm_plus (needs FASTV_PRUNE_SCHEDULE)
+#   pdrop            -> llava.eval.model_vqa_loader_pdrop (needs FASTV_PRUNE_SCHEDULE)
+BASELINE_METHOD="${BASELINE_METHOD:-diff}"
+KEEP_TOKENS_AVG="${KEEP_TOKENS_AVG:-}"
+
 FASTV_K="${FASTV_K:-2}"
 FASTV_R="${FASTV_R:-0.5}"
 FASTV_SYS_LEN="${FASTV_SYS_LEN:-35}"
@@ -153,7 +161,48 @@ _prune_layers=()
 _prune_schedule=()
 [[ -n "$FASTV_PRUNE_SCHEDULE" ]] && _prune_schedule=(--fastv-prune-schedule "$FASTV_PRUNE_SCHEDULE")
 
+# Entry module + method-specific flags per BASELINE_METHOD.
+case "$BASELINE_METHOD" in
+  diff)
+    ENTRY_MODULE="llava.eval.model_vqa_loader_diff"
+    _method_args=(
+      --fastv-k "$FASTV_K"
+      --fastv-r "$FASTV_R"
+      --fastv-sys-len "$FASTV_SYS_LEN"
+      --fastv-image-len "$FASTV_IMAGE_LEN"
+      "${_prune_layers[@]}"
+      "${_prune_schedule[@]}"
+      --fastv-rope-positions-after-prune "$FASTV_ROPE_POSITIONS"
+      --fastv-rope-table-len "$FASTV_ROPE_TABLE_LEN"
+      --fastv-diff-lambda-tt "$LAMBDA_TT"
+      --fastv-diff-stage2-layer-offset "$STAGE2_LAYER_OFFSET"
+      --fastv-diff-stage2-diversity-gamma "$STAGE2_DIVERSITY_GAMMA"
+    )
+    ;;
+  sparsevlm|sparsevlm_plus|pdrop)
+    [[ -n "$FASTV_PRUNE_SCHEDULE" ]] || { echo "[parallel][ERROR] BASELINE_METHOD=${BASELINE_METHOD} requires FASTV_PRUNE_SCHEDULE" >&2; exit 1; }
+    case "$BASELINE_METHOD" in
+      sparsevlm) ENTRY_MODULE="llava.eval.model_vqa_loader_sparsevlm" ;;
+      sparsevlm_plus) ENTRY_MODULE="llava.eval.model_vqa_loader_sparsevlm_plus" ;;
+      pdrop) ENTRY_MODULE="llava.eval.model_vqa_loader_pdrop" ;;
+    esac
+    _method_args=(
+      --prune-schedule "$FASTV_PRUNE_SCHEDULE"
+      --fastv-sys-len "$FASTV_SYS_LEN"
+      --fastv-image-len "$FASTV_IMAGE_LEN"
+      --fastv-rope-table-len "$FASTV_ROPE_TABLE_LEN"
+    )
+    [[ -n "$KEEP_TOKENS_AVG" ]] && _method_args+=(--keep-tokens-avg "$KEEP_TOKENS_AVG")
+    ;;
+  *)
+    echo "[parallel][ERROR] unknown BASELINE_METHOD=${BASELINE_METHOD} for the native runner" >&2
+    exit 1
+    ;;
+esac
+
 echo "[config] MODEL_PATH=${MODEL_PATH}"
+echo "[config] BASELINE_METHOD=${BASELINE_METHOD} ENTRY_MODULE=${ENTRY_MODULE}"
+[[ -n "$KEEP_TOKENS_AVG" ]] && echo "[config] KEEP_TOKENS_AVG=${KEEP_TOKENS_AVG}"
 echo "[config] BACKBONE_NAME=${BACKBONE_NAME}"
 echo "[config] DATASET_DIR=${DATASET_DIR}"
 echo "[config] DATASET_NAME=${DATASET_NAME}"
@@ -178,7 +227,7 @@ for i in $(seq 0 $((NUM_GPUS - 1))); do
   fi
   _WORKER_LOG="${LOG_DIR}/part_${i}.log"
   echo "[parallel] CUDA_VISIBLE_DEVICES=${_WORKER_GPU} chunk ${i}/${NUM_GPUS} log=${_WORKER_LOG}"
-  CUDA_VISIBLE_DEVICES="${_WORKER_GPU}" python -m llava.eval.model_vqa_loader_diff \
+  CUDA_VISIBLE_DEVICES="${_WORKER_GPU}" python -m "$ENTRY_MODULE" \
     "${_mb[@]}" \
     --model-path "$MODEL_PATH" \
     --question-file "$QUESTION_FILE" \
@@ -189,17 +238,7 @@ for i in $(seq 0 $((NUM_GPUS - 1))); do
     "${_top_p[@]}" \
     --num_beams "$NUM_BEAMS" \
     --max_new_tokens "$MAX_NEW_TOKENS" \
-    --fastv-k "$FASTV_K" \
-    --fastv-r "$FASTV_R" \
-    --fastv-sys-len "$FASTV_SYS_LEN" \
-    --fastv-image-len "$FASTV_IMAGE_LEN" \
-    "${_prune_layers[@]}" \
-    "${_prune_schedule[@]}" \
-    --fastv-rope-positions-after-prune "$FASTV_ROPE_POSITIONS" \
-    --fastv-rope-table-len "$FASTV_ROPE_TABLE_LEN" \
-    --fastv-diff-lambda-tt "$LAMBDA_TT" \
-    --fastv-diff-stage2-layer-offset "$STAGE2_LAYER_OFFSET" \
-    --fastv-diff-stage2-diversity-gamma "$STAGE2_DIVERSITY_GAMMA" \
+    "${_method_args[@]}" \
     --num-chunks "$NUM_GPUS" \
     --chunk-idx "$i" > "$_WORKER_LOG" 2>&1 &
   pids+=($!)

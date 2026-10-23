@@ -44,6 +44,16 @@ if [[ "$BACKBONE_NAME_LC" == *convllava* || "$MODEL_PATH_LC" == *convllava* || "
   exit 1
 fi
 
+# BASELINE_METHOD selects the eval entry + its method-specific flags.
+#   diff (default)   -> llava.eval.model_vqa_loader_hf_diff (unchanged behavior)
+#   fastv_baseline   -> llava.eval.model_vqa_loader_hf_fastv_baseline (needs KEEP_TOKENS_AVG)
+#   sparsevlm        -> llava.eval.model_vqa_loader_hf_sparsevlm (needs FASTV_PRUNE_SCHEDULE)
+#   sparsevlm_plus   -> llava.eval.model_vqa_loader_hf_sparsevlm_plus (needs FASTV_PRUNE_SCHEDULE)
+#   vispruner        -> llava.eval.model_vqa_loader_hf_vispruner (needs KEEP_TOKENS_AVG)
+BASELINE_METHOD="${BASELINE_METHOD:-diff}"
+KEEP_TOKENS_AVG="${KEEP_TOKENS_AVG:-}"
+VISPRUNER_IMPORTANT_RATIO="${VISPRUNER_IMPORTANT_RATIO:-0.5}"
+
 FASTV_K="${FASTV_K:-2}"
 FASTV_R="${FASTV_R:-0.5}"
 FASTV_SYS_LEN="${FASTV_SYS_LEN:-35}"
@@ -172,7 +182,70 @@ case "$_no_fastv_diff_lc" in
   1|true|yes|on) _no_fastv_diff=(--no-fastv-diff) ;;
 esac
 
+# Entry module + method-specific flags per BASELINE_METHOD.
+case "$BASELINE_METHOD" in
+  diff)
+    ENTRY_MODULE="llava.eval.model_vqa_loader_hf_diff"
+    _method_args=(
+      --fastv-k "$FASTV_K"
+      --fastv-r "$FASTV_R"
+      --fastv-sys-len "$FASTV_SYS_LEN"
+      --fastv-image-len "$FASTV_IMAGE_LEN"
+      "${_prune_layers[@]}"
+      "${_prune_schedule[@]}"
+      "${_no_fastv_diff[@]}"
+      --fastv-rope-positions-after-prune "$FASTV_ROPE_POSITIONS"
+      --fastv-rope-table-len "$FASTV_ROPE_TABLE_LEN"
+      --fastv-diff-lambda-tt "$LAMBDA_TT"
+      --fastv-diff-stage2-layer-offset "$STAGE2_LAYER_OFFSET"
+      --fastv-diff-stage2-diversity-gamma "$STAGE2_DIVERSITY_GAMMA"
+    )
+    ;;
+  fastv_baseline)
+    [[ -n "$KEEP_TOKENS_AVG" ]] || { echo "[parallel][ERROR] BASELINE_METHOD=fastv_baseline requires KEEP_TOKENS_AVG" >&2; exit 1; }
+    ENTRY_MODULE="llava.eval.model_vqa_loader_hf_fastv_baseline"
+    _method_args=(
+      --keep-tokens-avg "$KEEP_TOKENS_AVG"
+      --fastv-k "$FASTV_K"
+      --fastv-sys-len "$FASTV_SYS_LEN"
+      --fastv-image-len "$FASTV_IMAGE_LEN"
+      --fastv-rope-table-len "$FASTV_ROPE_TABLE_LEN"
+      --fastv-rope-positions-after-prune "$FASTV_ROPE_POSITIONS"
+    )
+    ;;
+  sparsevlm|sparsevlm_plus)
+    [[ -n "$FASTV_PRUNE_SCHEDULE" ]] || { echo "[parallel][ERROR] BASELINE_METHOD=${BASELINE_METHOD} requires FASTV_PRUNE_SCHEDULE" >&2; exit 1; }
+    if [[ "$BASELINE_METHOD" == "sparsevlm" ]]; then
+      ENTRY_MODULE="llava.eval.model_vqa_loader_hf_sparsevlm"
+    else
+      ENTRY_MODULE="llava.eval.model_vqa_loader_hf_sparsevlm_plus"
+    fi
+    _method_args=(
+      --prune-schedule "$FASTV_PRUNE_SCHEDULE"
+      --fastv-sys-len "$FASTV_SYS_LEN"
+      --fastv-image-len "$FASTV_IMAGE_LEN"
+      --fastv-rope-table-len "$FASTV_ROPE_TABLE_LEN"
+    )
+    [[ -n "$KEEP_TOKENS_AVG" ]] && _method_args+=(--keep-tokens-avg "$KEEP_TOKENS_AVG")
+    ;;
+  vispruner)
+    [[ -n "$KEEP_TOKENS_AVG" ]] || { echo "[parallel][ERROR] BASELINE_METHOD=vispruner requires KEEP_TOKENS_AVG" >&2; exit 1; }
+    ENTRY_MODULE="llava.eval.model_vqa_loader_hf_vispruner"
+    _method_args=(
+      --visual-token-num "$KEEP_TOKENS_AVG"
+      --important-ratio "$VISPRUNER_IMPORTANT_RATIO"
+      --fastv-image-len "$FASTV_IMAGE_LEN"
+    )
+    ;;
+  *)
+    echo "[parallel][ERROR] unknown BASELINE_METHOD=${BASELINE_METHOD}" >&2
+    exit 1
+    ;;
+esac
+
 echo "[config] MODEL_PATH=${MODEL_PATH}"
+echo "[config] BASELINE_METHOD=${BASELINE_METHOD} ENTRY_MODULE=${ENTRY_MODULE}"
+[[ -n "$KEEP_TOKENS_AVG" ]] && echo "[config] KEEP_TOKENS_AVG=${KEEP_TOKENS_AVG}"
 echo "[config] BACKBONE_NAME=${BACKBONE_NAME}"
 echo "[config] DATASET_DIR=${DATASET_DIR}"
 echo "[config] DATASET_NAME=${DATASET_NAME}"
@@ -199,7 +272,7 @@ for i in $(seq 0 $((NUM_GPUS - 1))); do
   fi
   _WORKER_LOG="${LOG_DIR}/part_${i}.log"
   echo "[parallel] CUDA_VISIBLE_DEVICES=${_WORKER_GPU} chunk ${i}/${NUM_GPUS} log=${_WORKER_LOG}"
-  CUDA_VISIBLE_DEVICES="${_WORKER_GPU}" python -m llava.eval.model_vqa_loader_hf_diff \
+  CUDA_VISIBLE_DEVICES="${_WORKER_GPU}" python -m "$ENTRY_MODULE" \
     "${_mb[@]}" \
     --model-path "$MODEL_PATH" \
     --question-file "$QUESTION_FILE" \
@@ -209,19 +282,8 @@ for i in $(seq 0 $((NUM_GPUS - 1))); do
     "${_top_p[@]}" \
     --num_beams "$NUM_BEAMS" \
     --max_new_tokens "$MAX_NEW_TOKENS" \
-    --fastv-k "$FASTV_K" \
-    --fastv-r "$FASTV_R" \
-    --fastv-sys-len "$FASTV_SYS_LEN" \
-    --fastv-image-len "$FASTV_IMAGE_LEN" \
-    "${_prune_layers[@]}" \
-    "${_prune_schedule[@]}" \
+    "${_method_args[@]}" \
     "${_processor_pixels[@]}" \
-    "${_no_fastv_diff[@]}" \
-    --fastv-rope-positions-after-prune "$FASTV_ROPE_POSITIONS" \
-    --fastv-rope-table-len "$FASTV_ROPE_TABLE_LEN" \
-    --fastv-diff-lambda-tt "$LAMBDA_TT" \
-    --fastv-diff-stage2-layer-offset "$STAGE2_LAYER_OFFSET" \
-    --fastv-diff-stage2-diversity-gamma "$STAGE2_DIVERSITY_GAMMA" \
     --prompt-style "$PROMPT_STYLE" \
     --num-chunks "$NUM_GPUS" \
     --chunk-idx "$i" > "$_WORKER_LOG" 2>&1 &
