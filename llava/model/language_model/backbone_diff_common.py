@@ -173,12 +173,14 @@ def resolve_backbone_spec(model_name: str, specs: Iterable[DiffBackboneSpec]) ->
 def get_all_diff_backbone_specs() -> Tuple[DiffBackboneSpec, ...]:
     from .cambrian_diff import CAMBRIAN_DIFF_SPEC
     from .convllava_diff import CONVLLAVA_DIFF_SPEC
+    from .llava_next_diff import LLAVA_NEXT_34B_DIFF_SPEC
     from .llava_onevision_diff import LLAVA_ONEVISION_DIFF_SPEC
     from .qwen25_vl_diff import QWEN25_VL_DIFF_SPEC
 
     return (
         QWEN25_VL_DIFF_SPEC,
         LLAVA_ONEVISION_DIFF_SPEC,
+        LLAVA_NEXT_34B_DIFF_SPEC,
         CONVLLAVA_DIFF_SPEC,
         CAMBRIAN_DIFF_SPEC,
     )

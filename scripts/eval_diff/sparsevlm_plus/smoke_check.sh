@@ -617,6 +617,13 @@ run_pair() {
       return
     fi
   fi
+  if [[ "$backbone" == "llava_16" ]]; then
+    model_type="$(checkpoint_model_type "$model_path" 2>/dev/null || true)"
+    if [[ "$model_type" == "llava" || "$model_type" == "llava_llama" ]]; then
+      log_result "$backbone" "$dataset" "$keep" "FAIL" "unsupported original liuhaotian LLaVA-1.6 checkpoint at ${model_path}; use the Transformers-native llava-hf/llava-v1.6-34b-hf (model_type=llava_next)"
+      return
+    fi
+  fi
   case "$dataset_lc" in
     mmmu)
       run_mmmu_smoke "$backbone" "$model_path" "$model_base" "$dataset" "$keep" "$image_len" "$schedule" "$conv_mode"
@@ -636,11 +643,13 @@ run_pair() {
 
 QWEN25_VL_MODEL_PATH="${QWEN25_VL_MODEL_PATH:-checkpoints/qwen2.5-vl-7b-instruct}"
 LLAVA_ONEVISION_MODEL_PATH="${LLAVA_ONEVISION_MODEL_PATH:-checkpoints/llava-onevision-qwen2-7b-ov-hf}"
+LLAVA_16_MODEL_PATH="${LLAVA_16_MODEL_PATH:-checkpoints/llava-v1.6-34b-hf}"
 CONVLLAVA_MODEL_PATH="${CONVLLAVA_MODEL_PATH:-checkpoints/convllava-7b}"
 CAMBRIAN_MODEL_PATH="${CAMBRIAN_MODEL_PATH:-checkpoints/cambrian-13b}"
 
 QWEN25_VL_DATASETS="${QWEN25_VL_DATASETS:-mathvista mmstar ai2d pope gqa}"
 LLAVA_ONEVISION_DATASETS="${LLAVA_ONEVISION_DATASETS:-mmstar mme ai2d gqa seed}"
+LLAVA_16_DATASETS="${LLAVA_16_DATASETS:-pope seed textvqa gqa}"
 CONVLLAVA_DATASETS="${CONVLLAVA_DATASETS:-realworldqa mmmu textvqa seed}"
 CAMBRIAN_DATASETS="${CAMBRIAN_DATASETS:-mmvp mathvista chartqa mmbench}"
 
@@ -653,6 +662,12 @@ fi
 if should_run_backbone llava_onevision; then
   for dataset in $LLAVA_ONEVISION_DATASETS; do
     run_pair llava_onevision "$LLAVA_ONEVISION_MODEL_PATH" "${LLAVA_ONEVISION_MODEL_BASE:-}" "$dataset" "${LLAVA_ONEVISION_KEEP:-146}" 729 processor_chat_template "${LLAVA_ONEVISION_PROCESSOR_MAX_PIXELS:-}"
+  done
+fi
+
+if should_run_backbone llava_16; then
+  for dataset in $LLAVA_16_DATASETS; do
+    run_pair llava_16 "$LLAVA_16_MODEL_PATH" "${LLAVA_16_MODEL_BASE:-}" "$dataset" "${LLAVA_16_KEEP:-128}" 1176 processor_chat_template "${LLAVA_16_PROCESSOR_MAX_PIXELS:-}"
   done
 fi
 

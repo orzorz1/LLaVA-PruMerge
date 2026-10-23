@@ -95,6 +95,81 @@ def _validate_external_backbone_checkpoint(backbone_spec, model_path):
                 "llava_qwen diff adapter before enabling the original checkpoint."
             )
 
+    if backbone_spec.name == "llava-1.6-34b":
+        model_type = (cfg or {}).get("model_type")
+        architectures = (cfg or {}).get("architectures") or []
+        original_repo_id = "liuhaotian/llava-v1.6-34b"
+        original_basename = "llava-v1.6-34b"
+        model_path_parts = model_path_lc.rstrip("/").split("/")
+        path_looks_original = model_path_lc == original_repo_id or (
+            bool(model_path_parts) and model_path_parts[-1] == original_basename
+        )
+        is_original_next = model_type in {"llava", "llava_llama"} or (cfg is None and path_looks_original)
+        if is_original_next:
+            raise RuntimeError(
+                "The selected LLaVA-1.6 34B checkpoint is the original liuhaotian LLaVA-NeXT format "
+                f"(model_type={model_type!r}, architectures={architectures!r}). "
+                "Loading it through the Hugging Face AutoProcessor/Transformers-native diff runner is invalid: "
+                "Transformers would initialize the language model, vision tower, and projector from scratch. "
+                "Use the Transformers-native llava-hf/llava-v1.6-34b-hf checkpoint (model_type=llava_next) "
+                "for this runner."
+            )
+
+
+def _llava16_image_grid_pinpoints():
+    """SparseVLM+ Table 3 fixes LLaVA-1.6 34B to 1176 vanilla vision tokens,
+    which corresponds to restricting the AnyRes grid to a single 336x336 tile
+    (576 base + 24x25 tile-with-newline).  Override with
+    LLAVA16_IMAGE_GRID_PINPOINTS='[[336,672],[672,336]]', or set it to
+    'default' to keep the checkpoint's dynamic grids (schedule targets are
+    scaled by n_img/1176 at runtime either way)."""
+    raw = os.environ.get("LLAVA16_IMAGE_GRID_PINPOINTS", "").strip()
+    if raw.lower() in {"default", "keep", "off"}:
+        return None
+    if raw:
+        import ast
+
+        value = ast.literal_eval(raw)
+        ok = (
+            isinstance(value, (list, tuple))
+            and len(value) > 0
+            and all(
+                isinstance(p, (list, tuple))
+                and len(p) == 2
+                and all(isinstance(x, int) and x > 0 for x in p)
+                for p in value
+            )
+        )
+        if not ok:
+            raise ValueError(
+                f"Invalid LLAVA16_IMAGE_GRID_PINPOINTS: {raw!r}; expected e.g. '[[336,336]]' or 'default'"
+            )
+        return [list(p) for p in value]
+    return [[336, 336]]
+
+
+def _apply_llava16_fixed_grid(model, processor):
+    # transformers>=4.47 processors need patch_size / vision_feature_select_strategy
+    # to expand <image> into the real token count; older llava-hf snapshots may
+    # miss them in processor_config.json.
+    if getattr(processor, "patch_size", None) is None:
+        vision_config = getattr(model.config, "vision_config", None)
+        processor.patch_size = int(getattr(vision_config, "patch_size", 14) or 14)
+    if getattr(processor, "vision_feature_select_strategy", None) is None:
+        processor.vision_feature_select_strategy = getattr(
+            model.config, "vision_feature_select_strategy", "default"
+        )
+
+    pinpoints = _llava16_image_grid_pinpoints()
+    if pinpoints is None:
+        print("[LLaVA-1.6] keeping checkpoint image_grid_pinpoints (dynamic AnyRes)")
+        return
+    model.config.image_grid_pinpoints = pinpoints
+    image_processor = getattr(processor, "image_processor", None)
+    if image_processor is not None and hasattr(image_processor, "image_grid_pinpoints"):
+        image_processor.image_grid_pinpoints = pinpoints
+    print(f"[LLaVA-1.6] image_grid_pinpoints pinned to {pinpoints} (SparseVLM+ 1176-token setting)")
+
 
 def _patch_convllava_vision_tower_path(backbone_spec, config, model_path):
     if backbone_spec is None or backbone_spec.name != "convllava-7b":
@@ -229,7 +304,7 @@ def load_pretrained_model_diff(
         right = right + (0,) * (size - len(right))
         return left < right
 
-    if backbone_spec is not None and backbone_spec.name in {"qwen2.5-vl-7b", "llava-onevision-7b"}:
+    if backbone_spec is not None and backbone_spec.name in {"qwen2.5-vl-7b", "llava-onevision-7b", "llava-1.6-34b"}:
         min_transformers = "4.49.0"
         if _version_lt(transformers.__version__, min_transformers):
             raise RuntimeError(
@@ -258,7 +333,8 @@ def load_pretrained_model_diff(
         # Qwen2/Qwen2.5-family checkpoints (Qwen2.5-VL, LLaVA-OneVision) ship in
         # bfloat16; fp16 overflows their activations and generation degenerates
         # (NaN logits -> argmax picks token 0 == "!" for Qwen2 vocab).
-        if backbone_spec is not None and backbone_spec.name in {"qwen2.5-vl-7b", "llava-onevision-7b"}:
+        # Yi-34B (LLaVA-1.6 34B) is also a bfloat16-trained model.
+        if backbone_spec is not None and backbone_spec.name in {"qwen2.5-vl-7b", "llava-onevision-7b", "llava-1.6-34b"}:
             if torch.cuda.is_available() and torch.cuda.is_bf16_supported():
                 kwargs["torch_dtype"] = torch.bfloat16
                 # torch<2.1 CUDA lacks bf16 bilinear interpolate, which OneVision's
@@ -325,6 +401,8 @@ def load_pretrained_model_diff(
             return _require_transformers_class("Qwen2_5_VLForConditionalGeneration")
         if backbone_spec.name == "llava-onevision-7b":
             return _require_transformers_class("LlavaOnevisionForConditionalGeneration")
+        if backbone_spec.name == "llava-1.6-34b":
+            return _require_transformers_class("LlavaNextForConditionalGeneration")
         if backbone_spec.name == "convllava-7b":
             raise RuntimeError(
                 "ConvLLaVA is a native LLaVA-compatible backbone in this codebase. "
@@ -546,8 +624,12 @@ def load_pretrained_model_diff(
                     else ""
                 )
             )
-            # Final guard: vision tower must stay on CUDA for Conv3d half/bf16.
+            # Final guard: vision tower must stay on CUDA for conv half/bf16.
             visual = getattr(model, "visual", None)
+            if visual is None:
+                visual = getattr(model, "vision_tower", None)
+            if visual is None and hasattr(model, "model"):
+                visual = getattr(model.model, "vision_tower", None)
             if visual is not None:
                 try:
                     vdev = next(visual.parameters()).device
@@ -565,6 +647,8 @@ def load_pretrained_model_diff(
     image_processor = None
     if backbone_spec is not None and not use_native_llava_loader:
         image_processor = transformers.AutoProcessor.from_pretrained(model_path, trust_remote_code=True)
+        if backbone_spec.name == "llava-1.6-34b":
+            _apply_llava16_fixed_grid(model, image_processor)
 
     if use_native_llava_loader:
         mm_use_im_start_end = getattr(model.config, "mm_use_im_start_end", False)

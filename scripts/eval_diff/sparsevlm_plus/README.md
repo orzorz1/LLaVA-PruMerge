@@ -7,10 +7,19 @@
 ```text
 qwen25_vl.sh          # Qwen2.5-VL 7B: GQA/POPE/MMStar/AI2D/MathVista, keep 512/384/256
 llava_onevision.sh    # LLaVA-OneVision 7B: GQA/MME/MMStar/AI2D/SEED, keep 292/219/146
+llava_16.sh           # LLaVA-1.6 34B: POPE/SEED/TextVQA/GQA, keep 384/256/128（论文 Table 3）
 convllava.sh          # ConvLLaVA 7B: RealWorldQA/SEED/TextVQA/MMMU, keep 192/128/64
 cambrian.sh           # Cambrian-1 13B: MMBench/MathVista/ChartQA/MMVP, keep 192/128/64
-run_all.sh            # 顺序运行上面四组
+run_all.sh            # 顺序运行上面几组（SUITES 变量控制，如 SUITES=llava_16）
 ```
+
+LLaVA-1.6 34B 使用 Transformers-native 的 `llava-hf/llava-v1.6-34b-hf` checkpoint 走 HF runner。
+原始 `liuhaotian/llava-v1.6-34b`（`model_type=llava`/`llava_llama`）会被 builder 和 suite 拒绝。
+builder 默认把 `image_grid_pinpoints` 固定为 `[[336,336]]`，令原始视觉 token 数与论文的 1176
+对齐（576 base + 24x25 tile）；非正方形图片经 AnyRes unpad 后 token 略少，剪枝表按
+`n_img/1176` 比例缩放。想保留 checkpoint 的动态网格时设 `LLAVA16_IMAGE_GRID_PINPOINTS=default`。
+34B bf16 权重约 68GB，单 worker 需要 80G 显存；显存不足时用
+`NUM_GPUS=1 GPU_IDS="0+1" DEVICE_MAP=auto` 把一个 worker 切到多张卡。
 
 `run_all.sh` 和每个 suite 都是容错执行：某个 `dataset × keep` 组合失败后会继续跑后续组合，某个 backbone suite 失败后也会继续跑后续 suite。脚本结束时会汇总失败项；只要存在失败项，最终退出码仍为非零，便于调度系统识别。
 

@@ -73,6 +73,10 @@ NUM_BEAMS="${NUM_BEAMS:-1}"
 PROCESSOR_MIN_PIXELS="${PROCESSOR_MIN_PIXELS:-}"
 PROCESSOR_MAX_PIXELS="${PROCESSOR_MAX_PIXELS:-}"
 PROMPT_STYLE="${PROMPT_STYLE:-default}"
+# Optional device_map override for the Python entry (default there is cuda:0).
+# Use DEVICE_MAP=auto with grouped GPU_IDS (e.g. NUM_GPUS=2 GPU_IDS="0+1,2+3")
+# to shard one large model (LLaVA-1.6 34B) across several GPUs per worker.
+DEVICE_MAP="${DEVICE_MAP:-}"
 
 _resolve_builtin_dataset_paths() {
   local eval_root dataset_lc
@@ -181,6 +185,8 @@ _no_fastv_diff_lc="$(printf '%s' "${NO_FASTV_DIFF:-}" | tr '[:upper:]' '[:lower:
 case "$_no_fastv_diff_lc" in
   1|true|yes|on) _no_fastv_diff=(--no-fastv-diff) ;;
 esac
+_device_map=()
+[[ -n "$DEVICE_MAP" ]] && _device_map=(--device-map "$DEVICE_MAP")
 
 # Entry module + method-specific flags per BASELINE_METHOD.
 case "$BASELINE_METHOD" in
@@ -262,11 +268,14 @@ echo "[config] FASTV_DIFF_LAMBDA_TT=${LAMBDA_TT} STAGE2_OFFSET=${STAGE2_LAYER_OF
 echo "[config] NO_FASTV_DIFF=${NO_FASTV_DIFF:-0}"
 echo "[config] ROPE_POS=${FASTV_ROPE_POSITIONS} ROPE_TABLE_LEN=${FASTV_ROPE_TABLE_LEN}"
 echo "[config] PROMPT_STYLE=${PROMPT_STYLE}"
+echo "[config] DEVICE_MAP=${DEVICE_MAP:-cuda:0}"
 echo "[config] TEMPERATURE=${TEMPERATURE} TOP_P=${TOP_P:-none} NUM_BEAMS=${NUM_BEAMS} MAX_NEW_TOKENS=${MAX_NEW_TOKENS}"
 
 for i in $(seq 0 $((NUM_GPUS - 1))); do
   if [[ -n "$GPU_IDS" ]]; then
+    # "0+1" groups several physical GPUs into one worker (use with DEVICE_MAP=auto).
     _WORKER_GPU="${_GPU_ARR[$i]// /}"
+    _WORKER_GPU="${_WORKER_GPU//+/,}"
   else
     _WORKER_GPU="$i"
   fi
@@ -284,6 +293,7 @@ for i in $(seq 0 $((NUM_GPUS - 1))); do
     --max_new_tokens "$MAX_NEW_TOKENS" \
     "${_method_args[@]}" \
     "${_processor_pixels[@]}" \
+    "${_device_map[@]}" \
     --prompt-style "$PROMPT_STYLE" \
     --num-chunks "$NUM_GPUS" \
     --chunk-idx "$i" > "$_WORKER_LOG" 2>&1 &
