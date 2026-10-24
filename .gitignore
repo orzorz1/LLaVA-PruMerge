@@ -19,4 +19,5 @@ skills/
 
 # Local secrets (OpenAI key for MathVista official scorer, etc.)
 .env
-.env.local
+.env.*
+!.env.example
