@@ -21,3 +21,32 @@ skills/
 .env
 .env.*
 !.env.example
+
+# Local research material, datasets and generated results
+/ccfa-workfiles/
+/output/
+/outputs/
+/work_dirs/
+/tmp/
+/笔记/
+/figures/
+/images/
+/playground/data/
+/docs/gansvlm/
+/llava/eval/table/answer/
+/llava/eval/table/results/
+/llava/eval/table/review/
+/llava/eval/table/caps_boxes_coco2014_val_80.jsonl
+/llava/eval/table/question.jsonl
+/llava/eval/webpage/figures/
+/llava/serve/examples/
+
+# Downloaded models and caches
+/checkpoints/
+/models/
+/data/
+/cache/
+*.safetensors
+*.ckpt
+*.pt
+*.pth
